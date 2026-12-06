@@ -371,6 +371,10 @@ input, select {
 .pw-wrap input { width: 100%; padding-right: 58px; box-sizing: border-box; }
 .pw-toggle { position: absolute; right: 6px; top: 50%; transform: translateY(-50%); border: 0; background: none; font-size: 12px; font-weight: 700; cursor: pointer; color: var(--forest2); padding: 4px 6px; }
 /* unDraw art, recoloured to the app amber: sign-in, upload, no-match, offline */
+.welcome-card { display: grid; grid-template-columns: 120px 1fr auto; gap: 14px; align-items: center; margin-bottom: 16px; padding: 12px; border: 1px solid var(--line); border-radius: 14px; animation: rise .6s var(--ease) both; }
+.welcome-card b { display: block; margin-bottom: 4px; }
+.welcome-ill { width: 120px; height: auto; }
+@media (max-width: 560px) { .welcome-card { grid-template-columns: 1fr; text-align: center; } .welcome-ill { margin: 0 auto; } }
 .auth-ill { display: block; width: min(210px, 62%); height: auto; margin: 0 auto 8px; }
 .empty-ill-wrap { display: grid; gap: 10px; justify-items: center; }
 .empty-ill { width: min(190px, 58%); height: auto; }

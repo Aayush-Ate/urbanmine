@@ -14,6 +14,12 @@ import searchArt from './assets/illustrations/search.svg'
 import offlineArt from './assets/illustrations/offline.svg'
 import requestsArt from './assets/illustrations/requests.svg'
 import matchesArt from './assets/illustrations/matches.svg'
+import photoUploadArt from './assets/illustrations/photo-upload.svg'
+import notSiteArt from './assets/illustrations/not-site.svg'
+import needLocationArt from './assets/illustrations/need-location.svg'
+import loadErrorArt from './assets/illustrations/load-error.svg'
+import welcomeArt from './assets/illustrations/welcome.svg'
+import signinArt from './assets/illustrations/signin.svg'
 import { describeDims, fromMm, measuredQuantity, toMm } from './lib/measureMath.js'
 import { createViewer, flyTo, setPins } from './lib/cesium.js'
 
@@ -869,11 +875,22 @@ function UploadPanel({ auth, onRequireAuth, onUnauthorized, onGoMarket }) {
   }
 
   const step = saved.length ? 2 : file ? 1 : 0
+  const [showWelcome, setShowWelcome] = useState(true)
 
   return (
     <div className="grid2">
       <div className="card bezel">
         <div className="card-in">
+          {showWelcome && (
+            <div className="welcome-card">
+              <img className="welcome-ill" src={welcomeArt} alt="" aria-hidden="true" />
+              <div>
+                <b>Welcome to UrbanMine</b>
+                <span className="muted small">Turn demolition waste into revenue. Start with a site photo.</span>
+              </div>
+              <button type="button" className="cta ghost sm" onClick={() => setShowWelcome(false)}>Got it</button>
+            </div>
+          )}
           <h2>1 · Site photo</h2>
           <p className="muted">Drop a demolition photo. The AI reads the <b>location from the photo itself</b> (GPS tag), falls back to this device when the photo has none, and detects materials. You verify.</p>
           <div className="steps" aria-label="Progress">
@@ -922,7 +939,7 @@ function UploadPanel({ auth, onRequireAuth, onUnauthorized, onGoMarket }) {
           ) : (
             <label className="drop" onDragOver={e => e.preventDefault()} onDrop={e => { e.preventDefault(); onFile(e.dataTransfer.files[0]) }}>
               <input type="file" accept="image/*" className="visually-hidden" onChange={e => onFile(e.target.files[0])} aria-label="Upload demolition site photo" />
-              <div className="drop-empty"><b>Drop photo / click to browse</b><span>JPG, PNG — site, pile, interior</span></div>
+              <div className="drop-empty"><img className="empty-ill" src={photoUploadArt} alt="" aria-hidden="true" /><b>Drop photo / click to browse</b><span>JPG, PNG — site, pile, interior</span></div>
             </label>
           )}
           <div className="snap-row">
@@ -988,7 +1005,7 @@ function UploadPanel({ auth, onRequireAuth, onUnauthorized, onGoMarket }) {
             </div>
           )}
           {!loading && phase === 'done' && !isSite && (
-            <div className="err" role="alert">Doesn't look like a construction site. No reusable materials found.</div>
+            <div className="err empty-ill-wrap" role="alert"><img className="empty-ill" src={notSiteArt} alt="" aria-hidden="true" />Doesn't look like a construction site. No reusable materials found.</div>
           )}
           {!loading && others.length > 0 && (
             <div className="noncon">
@@ -1255,7 +1272,7 @@ function MarketPanel({ auth, onRequireAuth, onUnauthorized, onGoUpload }) {
           <button className="cta sm" onClick={() => load()}>Search<span className="cta-ic">⌕</span></button>
           <button type="button" className="cta ghost sm" onClick={reset}>Reset</button>
         </div>
-        {loadError && <div className="err" role="alert">{loadError}</div>}
+        {loadError && <div className="err empty-ill-wrap" role="alert"><img className="empty-ill" src={loadErrorArt} alt="" aria-hidden="true" />{loadError}</div>}
         <div className="mono small muted filter-count" role="status">
           {loadingList ? 'loading listings…' : `${items.length} listing${items.length === 1 ? '' : 's'} in range`}
         </div>
@@ -1411,7 +1428,7 @@ function MatchPanel() {
             <span className="tag">{r.material}</span>
           </div>
         ))}
-        {res.length === 0 && <div className="empty empty-ill-wrap"><img className="empty-ill" src={matchesArt} alt="" aria-hidden="true" />No matches in range.</div>}
+        {res.length === 0 && (q.lat == null ? <div className="empty empty-ill-wrap"><img className="empty-ill" src={needLocationArt} alt="" aria-hidden="true" />Pick a buyer location to see matches.</div> : <div className="empty empty-ill-wrap"><img className="empty-ill" src={matchesArt} alt="" aria-hidden="true" />No matches in range.</div>)}
       </div>
     </div></div>
   )
@@ -1470,6 +1487,7 @@ function RequestsPanel({ auth, onRequireAuth, onUnauthorized }) {
   if (!auth?.token) {
     return (
       <div className="card bezel"><div className="card-in">
+        <img className="auth-ill" src={signinArt} alt="" aria-hidden="true" />
         <h2>Requests</h2>
         <p className="muted">Sign in to manage incoming buyer inquiries on your listings or track requests you have sent.</p>
         <button type="button" className="cta sm" onClick={() => onRequireAuth('Sign in to view incoming and sent requests.')}>
