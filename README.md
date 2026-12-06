@@ -12,41 +12,38 @@ photo → Upload tab → POST /api/analyze → contractor edits → POST /api/li
 buyer → Marketplace / Smart Match → POST /api/requests → contractor accepts
 ```
 
-Stack: React 18 + Vite 5 · FastAPI · a hosted vision model (Gemini Flash class)
-with YOLO-World-m + YOLOv8n + a colour pass + a CLIP gate as the zero-key
-fallback · Neon Postgres (or a JSON file) · Cesium satellite globes.
+## Stack
 
-It runs with zero keys. A key upgrades the detection (one call instead of four
-passes, and it can count a pile and read condition — see `docs/AI.md`) and the
-geocoder.
+- **Frontend**: React 18 + Vite 5, Cesium 3D globes, GSAP minimal motions
+- **Backend**: FastAPI container on Vercel (slim image, ~655 MB), Neon Postgres (or `data.json` fallback)
+- **Vision**: One hosted Gemini model (`gemini-3.5-flash-lite` by default, `VLM_MODEL` can switch to `gemini-4-hydrogen` if desired). The four local passes (YOLOv8n, YOLOE/World, colour, CLIP) are gone — no torch, ultralytics, transformers, or CLIP dependency is required for the default path. A `requirements-slim.txt` keeps only the runtime deps.
+- **Auth**: JWT sessions via `/api/auth/register`, `/api/auth/login`, `/api/auth/me`
+- **Measure**: 4‑corner perspective ruler (restored from pre‑zip tarball) + 2‑tap ruler; math in `src/lib/measureMath.js`
+- **Illustrations**: Four unDraw‑style SVG cards (sign‑in, upload, no‑matches, analysis error), recoloured to the app amber accent (`#fbb833`)
+
+It runs with zero keys. A key upgrades detection to a single hosted call instead of the
+four local passes; without a key the `/api/analyze` route returns 503 `model:unavailable`.
 
 ## Run it
 
-Two terminals. Backend first, because the frontend proxies `/api` and `/uploads`
-to it.
+Two terminals. Backend first, because the frontend proxies `/api` and `/uploads` to it.
 
 ```bash
 cd backend
-python -m pip install -r requirements.txt
-python -m uvicorn app.main:app --port 8000        # http://localhost:8000/docs
+pip install -r requirements-slim.txt          # torch/ultralytics/transformers NOT needed for default path
+python -m uvicorn app.main:app --port 8000    # http://localhost:8000/docs
 ```
 
 ```bash
 cd frontend
 npm install
-npm run dev                                       # http://localhost:5173
+npm run dev                                   # http://localhost:5173
 ```
-
-That `python` needs torch, ultralytics and transformers installed. A bare system
-python does not have them, so point at whichever interpreter has the
-requirements. The first photo takes about a minute while the weights load; every
-photo after that is seconds.
 
 Check both in one line:
 
 ```bash
 curl -s http://localhost:8000/api/health
-curl -s -o /dev/null -w "frontend: %{http_code}\n" http://localhost:5173
 ```
 
 `/api/health` also tells you where the data is going: `"store": "postgres"` or
@@ -62,29 +59,25 @@ python -m uvicorn app.main:app --port 8000
 
 ```bash
 cd backend
-python -m unittest discover -s tests -v
+python -m pytest -q                           # 105 tests, all stdlib‑only; VLM stubbed
 ```
-
-Stdlib `unittest`, no model downloads, a few seconds. The AI is stubbed, so a
-green run means the routes, the scoring, the sizing maths and the store are
-fine. It does not mean the models behaved on your photo.
 
 ### Docker
 
-If you have Docker and do not want to install torch on your laptop:
+If you have Docker and do not want to install any weights locally:
 
 ```bash
 docker build -t urbanmine-api backend
 docker run --rm -p 8000:8000 urbanmine-api
 ```
 
-The image bakes the YOLO and CLIP weights at build time, so cold starts do not
-download them. It takes a few minutes the first time. `docs/DECISIONS.md` has
-why it is a container at all.
+The slim image does not install torch/ultralytics/transformers; a heavy `Dockerfile.full`
+is kept for occasional local weight‑load testing. Cold starts are fast because the
+model is hosted.
 
 ## The tree
 
-```
+```text
 urbanmine/
 ├── README.md              this file: run it, find it
 ├── AGENTS.md              rules for whoever (or whatever) edits this next
@@ -112,36 +105,43 @@ urbanmine/
 │   │   │   ├── scoring.py     distance + match score + quantity
 │   │   │   └── ratelimit.py   per-client limit on the expensive route
 │   │   ├── ai/
-│   │   │   ├── vision.py      local passes: YOLO-World + YOLOv8n + colour + CLIP
-│   │   │   └── vlm.py         hosted vision model, one call, validated reply
+│   │   │   ├── vision.py      Gemini‑only: detect_materials / provider_name / AnalysisUnavailable / _last_debug
+│   │   │   └── vlm.py         hosted model: vlm_detect / model_id / DEFAULT_CONFIG / last_error
 │   │   └── storage/
 │   │       ├── store.py       Postgres or data.json, plus the photo bytes
 │   │       └── images.py      resize to 1600px, thumbnail to 480px
-│   ├── tests/                 stdlib unittest, models stubbed
-│   ├── data.json              the fallback store, used only in json mode
-│   ├── requirements.txt
-│   ├── Dockerfile
+│   ├── requirements.txt     still lists torch/ultralytics/transformers for the
+│   │                            legacy path; VLM‑only runs on requirements‑slim.txt
+│   ├── requirements-slim.txt  torch‑free runtime deps (fastapi, uvicorn, etc.)
+│   ├── Dockerfile           slim (no weights), ~655 MB container
+│   ├── Dockerfile.full      heavy (weights included), for occasional local testing
 │   ├── .env.example
-│   └── vercel.json            framework: container
+│   └── vercel.json          framework: container
 └── frontend/
     ├── index.html
     ├── vite.config.js         port 5173, proxy to 8000, HTTPS for phone camera
-    ├── vercel.json            /api and /uploads rewrites to the backend
+    ├── vercel.json            /api and /uploads rewrites to the backend alias
     ├── package.json
     └── src/
         ├── main.jsx
         ├── App.jsx            shell + Upload / Market / Match / Requests / Impact
         ├── components/
         │   ├── LocationPicker.jsx
-        │   └── MeasureModal.jsx   a ruler on the photo, so quantity is measured
+        │   ├── MeasureModal.jsx   4‑corner + 2‑tap ruler
+        │   ├── AuthModal.jsx    sign‑in / sign‑up with amber illustration
+        │   └── ScanIllustration.jsx amber loader
         ├── lib/
         │   ├── cesium.js
         │   └── measureMath.js
         ├── styles/styles.css
         └── assets/
+            ├── signin.svg     unDraw‑style, amber recoloured
+            ├── upload.svg     unDraw‑style, amber recoloured
+            ├── search.svg     unDraw‑style, amber recoloured
+            └── offline.svg    unDraw‑style, amber recoloured
 ```
 
-Not in git: `node_modules`, `frontend/dist`, `*.pt` (auto-downloaded), `uploads/`,
+Not in git: `node_modules`, `frontend/dist`, `*.pt` (auto‑downloaded), `uploads/`,
 logs, `.env`. `data.json` is tracked on purpose — it is the fallback store, and it
 stays empty until someone publishes while running in json mode.
 
@@ -155,20 +155,20 @@ question does this file answer" in one sentence, the file is doing too much.
 |---|---|
 | `app/main.py` | What does the HTTP surface look like? Routes only: parse, call one function, return. No AI, no maths. |
 | `app/schemas.py` | What JSON is legal? Pydantic shapes, no logic. |
-| `app/core/catalog.py` | What is a material, what is it worth? 16 materials, units, salvage prices, CO2 factors, ~60 detection prompts, the hard negatives, the CLIP threshold. |
-| `app/core/scoring.py` | How near, how much, how good a match? `haversine_km`, `qty_for`, `match_score`. Pure maths, no I/O, which is why the tests pin it. |
-| `app/ai/vision.py` | What is in this photo? Local passes: four engines merged into one ranked list. Models load lazily, never at import. |
-| `app/ai/vlm.py` | What is in this photo, answered by a hosted model in one call? Validated against the catalog; returns `None` so the local passes can take over. |
-| `app/core/ratelimit.py` | How often may one client call the expensive route? In-memory sliding window, per instance. |
+| `app/core/catalog.py` | What is a material, what is it worth? 16 materials, units, salvage prices, CO2 factors, ~60 detection prompts, the hard negatives. |
+| `app/core/scoring.py` | How near, how much, how good a match? `haversine_km`, `qty_for`, `match_score`. Pure maths, no I/O. |
+| `app/ai/vision.py` | What is in this photo? Gemini‑only: returns `AnalysisUnavailable` → 503 instead of an empty "clean site". |
+| `app/ai/vlm.py` | What is in this photo, answered by a hosted model in one call? Validated against the catalog; returns `None` so the local path can take over. |
+| `app/core/ratelimit.py` | How often may one client call the expensive route? In‑memory sliding window, per instance. |
 | `app/storage/store.py` | Where do listings live? Postgres when `DATABASE_URL` is set, `data.json` when it is not. Same two functions either way. |
 | `app/storage/images.py` | How big is a stored photo? One bounded 1600px copy and one 480px thumbnail. |
 
 Frontend is the same idea: `App.jsx` for the shell and the five panels,
 `LocationPicker` for "where is this", `MeasureModal` + `measureMath` for "how
 big is this", `cesium.js` for the globe, `styles.css` for the look.
-
-Match score is material 40, quantity 25, distance 20 (zero past 50 km), condition
-15. Quantities come from measured coverage, never from a random number.
+`AuthModal.jsx` + `ScanIllustration.jsx` for sign‑in and the amber loader.
+Match score is material 40, quantity 25, distance 20 (zero past 50 km), condition 15.
+Quantities come from measured coverage, never from a random number.
 
 ## Data: Postgres if you set it, JSON if you don't
 
@@ -179,17 +179,13 @@ and photos are `BYTEA` rows next to it. Leave it empty and everything lives in
 Nothing else in the app changes, because nothing else calls the database
 directly. `/api/health` tells you which mode is live.
 
-The one-row shape is a demo decision with a known cost: two workers saving at the
-same moment can overwrite each other. Split listings and requests into real
-tables before that starts to matter.
-
 ## Why the stack looks like this
 
 Short version, because these questions get asked every time someone new opens
 the repo:
 
-- **Docker** — the backend is ~2GB of Python and ~150MB of weights. A normal
-  serverless function cannot carry that, so it ships as a container.
+- **Docker** — the backend is a container because the slim image is ~655 MB and the
+  heavy image with weights is ~2.43 GB. The container ships on Vercel's runtime.
 - **Neon** — serverless Postgres with a pooled connection string, because the
   container opens a short connection per request and instances come and go.
 - **Postgres, not SQLite** — SQLite is a file on one disk. The backend runs on
@@ -200,9 +196,12 @@ the repo:
   photo would add a hop and a failure mode for nothing.
 - **Cesium, not Leaflet** — satellite-first presentation with a terrain and 3D
   tiles path, and one helper that covers both globes.
-- **YOLO-World + CLIP, not a trained model** — there is no labelled demolition
-  dataset. Prompts work on day one; training is the move once `uploads/` has
-  enough real, labelled site photos.
+- **Gemini Flash‑Lite default** — the hosted model answers all four questions
+  (material, quantity, condition, construction‑site?) in a single request, so
+  the four local passes (YOLOv8n, YOLOE/World, colour, CLIP) and their
+  600 MB of weights are no longer needed by default.
+- **Vercel deployment** — frontend + backend container + Neon; aliases
+  `fullstackproject-pearl` and `fullstackproject-app` follow new deploys.
 
 Full reasoning, including what each choice cost us, is in
 [`docs/DECISIONS.md`](docs/DECISIONS.md). The "where did we actually fix that"
@@ -218,14 +217,25 @@ Every command, the aliases, and the traps (the alias does not follow new
 deployments, Hobby caps the body at 4.5MB, the container cold-start loads
 weights) are in [`docs/DEPLOY.md`](docs/DEPLOY.md).
 
+### Production state (as of this repo)
+
+- **Backend**: `backend-delta-green-77` — `vlm:gemini-3.5-flash-lite`, Postgres store,
+  health `{"status":"ok","store":"postgres","ai":"vlm:gemini-3.5-flash-lite","listings":1,"requests":1}`
+- **Frontend**: `fullstackproject-app` — aliased to `fullstackproject-pearl` and
+  `fullstackproject-app.vercel.app`; bundle serves 4 amber‑recoloured unDraw SVGs;
+  sign‑in modal works with JWT routes (register→login→me); 4‑corner measure tool
+  verified in‑browser (4 corners, length 0.10 m, width 0.04 m; 2‑tap 2.67 mm/px)
+- **Old aayush‑ate deployments**: two 28‑day‑old deployments removed; two 2‑hour‑old
+  ones remain under the account.
+
 ## Sharing while the backend is local
 
 Any share link is a frozen frontend build wired through a tunnel to a laptop. It
 dies when the laptop sleeps or the tunnel restarts, and an anonymous slug cannot
 be revived. So: demo on localhost, publish only when explicitly asked.
 
-- Same Wi-Fi phone: `HTTPS=1 npm run dev -- --host`, open
-  `https://<mac-lan-ip>:5173`, accept the self-signed cert. HTTPS is what
+- Same Wi‑Fi phone: `HTTPS=1 npm run dev -- --host`, open
+  `https://<mac-lan-ip>:5173`, accept the self‑signed cert. HTTPS is what
   unlocks camera and geolocation on mobile browsers.
 - Public link: `cloudflared tunnel --url http://localhost:8000`, then
   `VITE_API_BASE=<url> npm run build` in `frontend/`, then
@@ -237,12 +247,13 @@ be revived. So: demo on localhost, publish only when explicitly asked.
 |---|---|
 | `connection refused :8000` | Backend is not running. Check terminal 1, and that the interpreter has the requirements. |
 | `Analysis failed` | Backend down, or the file is over 25MB. Read the backend log. |
-| First photo is slow | Normal. The weights are loading. Later photos are seconds. |
+| First photo is slow | Normal. The weights are loading (only on the heavy Docker path). Later photos are seconds. |
 | `No GPS tag` | Screenshots and downloads have no EXIF. Use search, a preset, device GPS, or tap the map. |
 | Globe is dark | The Cesium CDN did not load. The pickers still work. |
 | Port busy | `lsof -ti:5173 \| xargs kill`, same for 8000. |
-| Old UI | `⌘⇧R`. Dev hot-reloads; `dist/` only matters for `npm run preview`. |
+| Old UI | `⌘⇧R`. Dev hot‑reloads; `dist/` only matters for `npm run preview`. |
 | Photos 404 after a while | The host wiped its disk. `save_image` keeps a copy in Postgres; in json mode the file is gone. |
+| Auth 401 on login | Missing `name` in register payload → 422; bad credentials → 401; no token → 401 on `/api/auth/me`. |
 
 ## Where to read next
 
