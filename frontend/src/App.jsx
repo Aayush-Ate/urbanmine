@@ -748,6 +748,16 @@ function UploadPanel({ onGoMarket }) {
   // change one field of one detection (qty, unit, condition, price)
   const updateDet = (i, k, v) => setDets(d => d.map((x, j) => j === i ? { ...x, [k]: v } : x))
 
+  // condition is a guess from the photo, so a new condition re-prices the rate.
+  // A rate the contractor has typed (one that no longer equals the old tier) is kept.
+  const setDetCondition = (i, condition) => setDets(ds => ds.map((d, j) => {
+    if (j !== i) return d
+    const tiers = d.price_by_condition
+    const untouched = tiers && Number(d.suggested_price_per_unit) === tiers[d.condition]
+    const rate = tiers?.[condition]
+    return { ...d, condition, ...(untouched && rate != null ? { suggested_price_per_unit: rate } : {}) }
+  }))
+
   // a measured size replaces the coverage guess for that one material
   const applyDims = (i, dims) => {
     setDets(ds => ds.map((d, j) => {
@@ -932,7 +942,7 @@ function UploadPanel({ onGoMarket }) {
                 <label>Unit<input value={d.unit} onChange={e => updateDet(i, 'unit', e.target.value)} /></label>
               </div>
               <div className="frow">
-                <label>Condition<select value={d.condition} onChange={e => updateDet(i, 'condition', e.target.value)}>
+                <label>Condition<select value={d.condition} onChange={e => setDetCondition(i, e.target.value)}>
                   {['Excellent', 'Good', 'Fair', 'Poor'].map(c => <option key={c}>{c}</option>)}
                 </select></label>
                 <label>Rate ₹ per {d.unit}<input type="number" min="0" step="1" inputMode="decimal" value={d.suggested_price_per_unit} onChange={e => updateDet(i, 'suggested_price_per_unit', e.target.value)} /></label>

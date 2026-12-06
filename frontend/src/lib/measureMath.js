@@ -35,6 +35,20 @@ export const fromMm = (mm, unit) => {
 export const sqFt = (l, w) => (l > 0 && w > 0 ? (l * w) / SQFT_MM2 : 0)
 export const cuFt = (l, w, h) => (l > 0 && w > 0 && h > 0 ? (l * w * h) / CUFT_MM3 : 0)
 
+// The width of a run is the distance across it, at right angles to its length.
+// A finger drawn across a slanted pile is longer than the pile is wide, so the
+// width is the component of the width line that is perpendicular to the length
+// line. Inputs are { a: {x,y}, b: {x,y} } in the same pixel space.
+export function perpendicularPx(length, width) {
+  const wx = width.b.x - width.a.x
+  const wy = width.b.y - width.a.y
+  const lx = length.b.x - length.a.x
+  const ly = length.b.y - length.a.y
+  const ll = Math.hypot(lx, ly)
+  if (ll === 0) return Math.hypot(wx, wy)
+  return Math.abs(lx * wy - ly * wx) / ll
+}
+
 // The quantity a listing stores, in the material's own unit.
 export function measuredQuantity(mode, dims) {
   if (!dims) return null
@@ -73,6 +87,8 @@ export function describeDims(mode, dims) {
   if (!dims) return ''
   if (mode === 'weight') return dims.kg > 0 ? `${round1(dims.kg)} kg` : ''
   if (mode === 'pieces') return dims.pieces > 0 ? `${Math.round(dims.pieces)} pcs` : ''
+  // a pipe is one run: its length, not a length × width
+  if (mode === 'length') return dims.length_mm > 0 ? fmtMetres(dims.length_mm) : ''
   const bits = [dims.length_mm, dims.width_mm]
   if (mode === 'volume') bits.push(dims.height_mm)
   if (!bits.every((v) => v > 0)) return ''

@@ -10,7 +10,7 @@
 import io
 import os
 
-from PIL import Image
+from PIL import Image, ImageOps
 
 from app.core.catalog import (
     CLIP_GATE, CLIP_LABELS, COCO_TO_MATERIAL, CONDITION_PRICE, MATERIAL_META,
@@ -330,19 +330,20 @@ def merge_hits(world_hits, yolo_hits):
 
 
 def add_visual_hits(merged, visual_hits, frame_ok, fabric_cov):
-    # color can make a real hit stronger. it should never make a listing alone.
-    # a color-only hit has no box, so we cant crop it. a wooden pen looks like
-    # timber and boom, fake listing. so only boost what a model already found,
-    # and only when clip says the frame is construction.
+    # color is a witness, not a detector. it can say "that brick colour is here
+    # too", which earns a small confidence bump and the "+ visual" tag that lets
+    # a yolov8n-only hit survive. it never adds coverage: the colour share of the
+    # whole frame is not the size of the pile, and adding it inflated quantities
+    # with wood floors and brick walls in the background.
+    # a color-only hit has no box, so it is never a listing on its own.
     if not frame_ok:
         return merged
-    for mat, conf, cov in visual_hits:
+    for mat, _conf, _cov in visual_hits:
         if mat not in merged:
             continue
         if fabric_cov > 0.5 and mat in ("Concrete", "Metal"):
             continue
-        merged[mat]["cov"] = min(merged[mat]["cov"] + cov * 0.5, 1.0)
-        merged[mat]["conf"] = round(max(merged[mat]["conf"], conf), 2)
+        merged[mat]["conf"] = round(min(merged[mat]["conf"] + 0.1, 0.95), 2)
         merged[mat]["source"] += " + visual"
     return merged
 
@@ -372,21 +373,22 @@ CLOTH_LABELS = {"clothes", "bedsheet", "fabric", "fabric / textile",
 
 
 def drop_household_hits(merged, others, frame_ok):
-    # bedsheet or bedroom should not become a listing.
+    # yolov8n is dumb on purpose: it sees a chair and calls it wood. a hit only it
+    # found is not a listing, on a site or in a bedroom, unless the colour pass
+    # also sees that material ("+ visual"). On a household frame it is dropped
+    # outright, whatever the colour says.
     #
-    # household = clip says the frame aint a site, or the excluded list has cloth.
-    # then drop the hits only yolov8n found. it sees a bed/chair and calls it wood.
-    # yolo-world hits stay: its prompts are real materials, and a worker next to
-    # a wood pile is still a wood pile.
+    # yolo-world hits always stay: its prompts are real materials, and a worker
+    # next to a wood pile is still a wood pile.
     has_cloth = any(item["label"] in CLOTH_LABELS for item in others)
-    if frame_ok and not has_cloth:
-        return merged, others
+    household = not frame_ok or has_cloth
 
     kept = {}
     for material, hit in merged.items():
         from_yolov8_only = ("yolov8n" in hit["source"]
                             and "yolo-world" not in hit["source"])
-        if from_yolov8_only:
+        colour_confirmed = "visual" in hit["source"]
+        if from_yolov8_only and (household or not colour_confirmed):
             others.append({
                 "label": f"{material.lower()} (household item, not listed)",
                 "count": 1,
@@ -396,6 +398,12 @@ def drop_household_hits(merged, others, frame_ok):
             kept[material] = hit
 
     return kept, others
+
+
+def price_by_condition(base):
+    # one rate per condition tier, from the same CONDITION_PRICE table the
+    # backend uses everywhere, so the frontend never holds its own copy.
+    return {c: round(base * mult) for c, mult in CONDITION_PRICE.items()}
 
 
 def build_detections(merged, condition, size=None):
@@ -429,6 +437,9 @@ def build_detections(merged, condition, size=None):
             "confidence": m["conf"],
             # guessed condition, so guessed price: Poor pays 40% of the base
             "suggested_price_per_unit": round(meta["price"] * CONDITION_PRICE.get(condition, 0.85)),
+            # the UI re-prices when the contractor changes the condition, so it
+            # needs every tier, not just the guessed one
+            "price_by_condition": price_by_condition(meta["price"]),
             "source": m["source"],
         })
     return dets
@@ -490,7 +501,8 @@ def detect_materials(image_bytes):
 
     # 1. shrink once, reuse for every pass
     small = downscale_for_ai(image_bytes)
-    image = Image.open(io.BytesIO(small)).convert("RGB")
+    # the stored photo is turned by its EXIF orientation, so the boxes must be too
+    image = ImageOps.exif_transpose(Image.open(io.BytesIO(small))).convert("RGB")
 
     # 2. run the 3 passes
     yolo_hits, yolo_others = yolo_infer(image)
@@ -550,7 +562,7 @@ def detect_materials(image_bytes):
 def downscale_for_ai(raw, max_side=1280):
     # shrink phone photo before ai. original file stays untouched.
     try:
-        img = Image.open(io.BytesIO(raw)).convert("RGB")
+        img = ImageOps.exif_transpose(Image.open(io.BytesIO(raw))).convert("RGB")
         if max(img.size) > max_side:
             img.thumbnail((max_side, max_side), Image.LANCZOS)
             buf = io.BytesIO()

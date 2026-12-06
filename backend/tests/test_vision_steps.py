@@ -121,6 +121,25 @@ class TestSuggestedPrice(unittest.TestCase):
         self.assertEqual(poor, 12)
         self.assertLess(poor, good)
 
+    def test_every_condition_tier_is_sent_for_repricing(self):
+        merged = {"Plywood": {"conf": 0.6, "cov": 0.5, "source": "yolo-world"}}
+        tiers = vision.build_detections(merged, "Good")[0]["price_by_condition"]
+        self.assertEqual(tiers, {"Excellent": 30, "Good": 26, "Fair": 20, "Poor": 12})
+
+
+class TestColourIsAWitness(unittest.TestCase):
+    def test_colour_never_adds_coverage(self):
+        # background wood floor in the colour pass must not inflate the pile
+        merged = {"Wood": {"conf": 0.6, "cov": 0.2, "source": "yolo-world", "piles": 1}}
+        out = vision.add_visual_hits(merged, [("Wood", 0.9, 0.7)], True, 0.0)
+        self.assertEqual(out["Wood"]["cov"], 0.2)
+        self.assertIn("+ visual", out["Wood"]["source"])
+
+    def test_colour_only_nudges_confidence(self):
+        merged = {"Wood": {"conf": 0.6, "cov": 0.2, "source": "yolo-world", "piles": 1}}
+        out = vision.add_visual_hits(merged, [("Wood", 0.9, 0.1)], True, 0.0)
+        self.assertAlmostEqual(out["Wood"]["conf"], 0.7)
+
 
 class TestShares(unittest.TestCase):
     def test_shares_add_to_one_hundred(self):
@@ -141,10 +160,22 @@ class TestHouseholdRules(unittest.TestCase):
         self.assertTrue(any("household item" in o["label"] for o in others))
 
     def test_person_on_a_site_keeps_the_wood(self):
-        # worker next to a wood pile is still a wood pile
-        merged = {"Wood": {"conf": 0.8, "cov": 0.4, "source": "yolov8n"}}
+        # worker next to a wood pile is still a wood pile: yolo-world saw it
+        merged = {"Wood": {"conf": 0.8, "cov": 0.4, "source": "yolo-world + yolov8n"}}
         others = [{"label": "person", "confidence": 0.9}]
         kept, _others = vision.drop_household_hits(merged, others, True)
+        self.assertIn("Wood", kept)
+
+    def test_a_lone_chair_on_a_site_is_not_wood(self):
+        # yolov8n saw furniture; the colour pass did not see wood. not a listing.
+        merged = {"Wood": {"conf": 0.8, "cov": 0.4, "source": "yolov8n"}}
+        kept, others = vision.drop_household_hits(merged, [], True)
+        self.assertEqual(kept, {})
+        self.assertTrue(any("household item" in o["label"] for o in others))
+
+    def test_chair_on_a_site_kept_when_colour_confirms_wood(self):
+        merged = {"Wood": {"conf": 0.8, "cov": 0.4, "source": "yolov8n + visual"}}
+        kept, _others = vision.drop_household_hits(merged, [], True)
         self.assertIn("Wood", kept)
 
     def test_bedsheet_drops_furniture_hit(self):
@@ -162,7 +193,7 @@ class TestHouseholdRules(unittest.TestCase):
 
     def test_clean_site_keeps_everything(self):
         merged = {
-            "Wood": {"conf": 0.8, "cov": 0.4, "source": "yolov8n"},
+            "Wood": {"conf": 0.8, "cov": 0.4, "source": "yolov8n + visual"},
             "Concrete": {"conf": 0.5, "cov": 0.3, "source": "yolo-world + visual"},
         }
         kept, others = vision.drop_household_hits(merged, [], True)
