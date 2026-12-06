@@ -378,6 +378,7 @@ input, select {
 .auth-ill { display: block; width: min(210px, 62%); height: auto; margin: 0 auto 8px; }
 .empty-ill-wrap { display: grid; gap: 10px; justify-items: center; }
 .empty-ill { width: min(190px, 58%); height: auto; }
+.drop-empty .empty-ill { width: min(280px, 70%); aspect-ratio: auto; object-fit: contain; margin: 0 auto 8px; }
 .err.empty-ill-wrap { text-align: center; }
 .req-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; margin-bottom: 12px; }
 .req-head h2 { margin: 0; }
