@@ -237,6 +237,24 @@ input, select {
 .step { flex: 1; text-align: center; font-size: 12px; font-weight: 700; padding: 8px 4px; border-radius: 99px; background: #c6c6c6; color: var(--ink2); }
 .step.on { background: var(--forest); color: #e6e6e6; }
 .step.done { background: var(--green); color: #d9d9d9; }
+/* Loader: flat illustration beside the two progress lines. The artwork is
+   inline SVG, so it keeps the site's amber and costs no extra request. */
+.think-wrap { display: flex; align-items: center; gap: 14px; margin: 12px 0; }
+.think-wrap .think { flex: 1; min-width: 0; }
+.scan-ill { width: 168px; max-width: 42%; flex: none; display: block; }
+.scan-ill .scan-beam { animation: scan-sweep 2.1s ease-in-out infinite alternate; }
+.scan-ill .dim-line { animation: dim-draw 2.6s ease-in-out infinite; }
+.scan-ill .phone-box { animation: phone-pulse 2.1s ease-in-out infinite; }
+@keyframes scan-sweep { from { transform: translateY(0); } to { transform: translateY(19px); } }
+@keyframes dim-draw { 0%, 100% { opacity: .35; } 50% { opacity: 1; } }
+@keyframes phone-pulse { 0%, 100% { opacity: .5; } 50% { opacity: 1; } }
+@media (prefers-reduced-motion: reduce) {
+  .scan-ill .scan-beam, .scan-ill .dim-line, .scan-ill .phone-box { animation: none; }
+}
+@media (max-width: 640px) {
+  .think-wrap { gap: 10px; }
+  .scan-ill { width: 116px; }
+}
 .think { display: grid; gap: 6px; margin: 10px 0; font-size: 14px; }
 .think .spin { display: inline-block; width: 14px; height: 14px; border: 2px solid var(--line); border-top-color: var(--amber); border-radius: 50%; animation: sp 0.8s linear infinite; vertical-align: -2px; margin-right: 8px; }
 @keyframes sp { to { transform: rotate(360deg); } }
@@ -315,6 +333,11 @@ input, select {
 .mstep.on { background: var(--amber); color: #1f1f1f; }
 .measure-ref { display: flex; gap: 12px; align-items: end; flex-wrap: wrap; background: #e6e6e6; border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px; }
 .measure-ref label { min-width: 190px; }
+/* The four-corner scale draws its own outline, so a mis-tap is visible before
+   a number is ever shown. Cyan, to stay distinct from the yellow measurement. */
+.measure-corner-no { position: absolute; transform: translate(-50%, -50%); background: #5ad1ff; color: #101010; border-radius: 99px; min-width: 15px; height: 15px; padding: 0 3px; display: grid; place-items: center; font-family: var(--font-mono); font-size: 9px; font-weight: 700; pointer-events: none; }
+.measure-methods { display: flex; gap: 6px; flex-wrap: wrap; width: 100%; }
+.measure-methods button { cursor: pointer; border: 1px solid var(--line); }
 .measure-custom { display: flex; gap: 10px; align-items: end; flex-wrap: wrap; }
 .measure-custom label { min-width: 130px; }
 .measure-note { margin-left: 6px; }
@@ -331,3 +354,22 @@ input, select {
   .crop-frame img { max-height: 64vh; }
   .crop-view-bar { font-size: 13px; }
 }
+/* Auth bar + modal + request direction tabs */
+.auth-pill { display: flex; align-items: center; gap: 8px; flex-wrap: nowrap; }
+.auth-pill .cta { margin-top: 0; white-space: nowrap; }
+.auth-user { font-family: var(--font-mono); font-size: 12px; font-weight: 700; white-space: nowrap; }
+.m-auth-btn { border: 1px solid rgba(255,255,255,.3); background: rgba(255,255,255,.08); color: #d9d9d9; border-radius: 99px; padding: 5px 10px; font-size: 12px; font-weight: 700; cursor: pointer; white-space: nowrap; }
+.m-auth-btn:hover { background: rgba(255,255,255,.16); }
+.auth-modal { width: min(440px, 94vw); }
+.auth-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 10px; }
+.auth-head h2 { margin: 0; }
+.auth-reason { margin: 0 0 12px; }
+.auth-form { display: grid; gap: 12px; }
+.auth-actions { display: flex; gap: 8px; align-items: center; margin-top: 4px; }
+.auth-actions .cta { margin-top: 0; }
+.req-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; margin-bottom: 12px; }
+.req-head h2 { margin: 0; }
+.req-head .unit-toggle { margin-left: 0; }
+.tag.ok { background: var(--green); color: #e6e6e6; }
+.tag.bad { background: var(--red); color: #fff; }
+.tag.own { background: #c6c6c6; color: var(--ink); border: 1px solid var(--line); }

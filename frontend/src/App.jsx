@@ -7,9 +7,12 @@ import { gsap } from 'gsap'
 import exifr from 'exifr'
 import LocationPicker from './components/LocationPicker.jsx'
 import MeasureModal from './components/MeasureModal.jsx'
+import AuthModal from './components/AuthModal.jsx'
+import ScanIllustration from './components/ScanIllustration.jsx'
 import { describeDims, fromMm, measuredQuantity, toMm } from './lib/measureMath.js'
 import { createViewer, flyTo, setPins } from './lib/cesium.js'
-import wipNote from './assets/work-in-progress.png'
+
+const TOKEN_KEY = 'urbanmine_token'
 
 // API reads VITE_API_BASE at build time. Empty string means dev mode,
 // Vite proxy sends /api to :8000. Share builds bake the tunnel URL here.
@@ -72,7 +75,7 @@ function boxColor(confidence) {
 const TABS = [
   { id: 'upload', label: 'Upload + AI', short: 'Upload', title: 'Upload + AI', sub: 'Drop demolition photos. AI reads location and materials.' },
   { id: 'market', label: 'Marketplace', short: 'Market', title: 'Marketplace', sub: 'Search reclaimed materials nearby.' },
-  { id: 'match', label: 'Smart Match', short: 'Match', title: 'Smart matching', sub: 'Work in progress — check back soon.' },
+  { id: 'match', label: 'Smart Match', short: 'Match', title: 'Smart matching', sub: 'Rank listings by material, quantity, distance and condition.' },
   { id: 'requests', label: 'Requests', short: 'Requests', title: 'Buyer requests' },
 ]
 
@@ -299,11 +302,40 @@ export default function App() {
   const [tab, setTab] = useState('upload')
   // health is the backend status from /api/health
   const [health, setHealth] = useState(null)
+  // auth holds { token, user } when signed in
+  const [auth, setAuth] = useState(null)
+  const [authModal, setAuthModal] = useState({ open: false, reason: '' })
 
-  // on load, check if backend is alive
+  // on load, check if backend is alive and verify any saved JWT
   useEffect(() => {
     fetch(`${API}/api/health`).then(r => r.json()).then(j => setHealth(j)).catch(() => {})
+    const token = typeof window !== 'undefined' ? window.localStorage.getItem(TOKEN_KEY) : null
+    if (!token) return
+    fetch(`${API}/api/auth/me`, { headers: { Authorization: `Bearer ${token}` } })
+      .then(r => (r.ok ? r.json() : Promise.reject(r.status)))
+      .then(j => {
+        if (j?.user) setAuth({ token, user: j.user })
+      })
+      .catch(() => {
+        window.localStorage.removeItem(TOKEN_KEY)
+        setAuth(null)
+      })
   }, [])
+
+  const openAuth = (reason = '') => setAuthModal({ open: true, reason })
+  const handleAuthSuccess = (payload) => {
+    if (typeof window !== 'undefined') window.localStorage.setItem(TOKEN_KEY, payload.token)
+    setAuth({ token: payload.token, user: payload.user })
+    setAuthModal({ open: false, reason: '' })
+  }
+  const logout = () => {
+    if (typeof window !== 'undefined') window.localStorage.removeItem(TOKEN_KEY)
+    setAuth(null)
+  }
+  const handleUnauthorized = (reason = 'Your session expired. Sign in again.') => {
+    logout()
+    openAuth(reason)
+  }
 
   // GSAP: sidebar animation on load, card feedback on tab switch.
   // Skipped entirely under prefers-reduced-motion.
@@ -349,21 +381,23 @@ export default function App() {
             {active.sub && <div className="m-sub">{active.sub}</div>}
           </div>
           <span className={health ? 'dot ok' : 'dot bad'} title="Backend status" />
+          {auth ? (
+            <button type="button" className="m-auth-btn" onClick={logout} title={`Signed in as ${auth.user.email}`}>
+              {auth.user.name} · Log Out
+            </button>
+          ) : (
+            <button type="button" className="m-auth-btn" onClick={() => openAuth()}>
+              Sign In
+            </button>
+          )}
         </header>
 
         <main className="page m-page" id="main">
           <div className="tab-panel" key={tab} role="tabpanel" id={`panel-${tab}`} aria-labelledby={`tab-${tab}`}>
-            {tab === 'upload' && <UploadPanel onGoMarket={() => setTab('market')} />}
-            {tab === 'market' && <MarketPanel onGoUpload={() => setTab('upload')} />}
-            {tab === 'match' && (
-              <WipPanel
-                title="Smart matching"
-                blurb="The ranking works, but the inventory is thin, so most searches come back empty. Check back soon."
-              />
-            )}
-            {tab === 'requests' && (
-              <WipPanel title="Buyer requests" />
-            )}
+            {tab === 'upload' && <UploadPanel auth={auth} onRequireAuth={openAuth} onUnauthorized={handleUnauthorized} onGoMarket={() => setTab('market')} />}
+            {tab === 'market' && <MarketPanel auth={auth} onRequireAuth={openAuth} onUnauthorized={handleUnauthorized} onGoUpload={() => setTab('upload')} />}
+            {tab === 'match' && <MatchPanel />}
+            {tab === 'requests' && <RequestsPanel auth={auth} onRequireAuth={openAuth} onUnauthorized={handleUnauthorized} />}
           </div>
         </main>
 
@@ -378,6 +412,14 @@ export default function App() {
             </button>
           ))}
         </nav>
+        {authModal.open && (
+          <AuthModal
+            apiBase={API}
+            reason={authModal.reason}
+            onSuccess={handleAuthSuccess}
+            onClose={() => setAuthModal({ open: false, reason: '' })}
+          />
+        )}
       </div>
     )
   }
@@ -421,41 +463,37 @@ export default function App() {
             <span className={health ? 'dot ok' : 'dot bad'} />
             {aiLabel(health) || 'connecting…'}
           </div>
+          <div className="auth-pill">
+            {auth ? (
+              <>
+                <span className="auth-user" title={auth.user.email}>{auth.user.name}</span>
+                <button type="button" className="cta ghost sm" onClick={logout}>Log Out</button>
+              </>
+            ) : (
+              <button type="button" className="cta sm" onClick={() => openAuth()}>Sign In</button>
+            )}
+          </div>
         </header>
 
         <main className="page" id="main">
           <div className="tab-panel" key={tab} role="tabpanel" id={`panel-${tab}`} aria-labelledby={`tab-${tab}`}>
-            {tab === 'upload' && <UploadPanel onGoMarket={() => setTab('market')} />}
-            {tab === 'market' && <MarketPanel onGoUpload={() => setTab('upload')} />}
-            {tab === 'match' && (
-              <WipPanel
-                title="Smart matching"
-                blurb="The ranking works, but the inventory is thin, so most searches come back empty. Check back soon."
-              />
-            )}
-            {tab === 'requests' && (
-              <WipPanel title="Buyer requests" />
-            )}
+            {tab === 'upload' && <UploadPanel auth={auth} onRequireAuth={openAuth} onUnauthorized={handleUnauthorized} onGoMarket={() => setTab('market')} />}
+            {tab === 'market' && <MarketPanel auth={auth} onRequireAuth={openAuth} onUnauthorized={handleUnauthorized} onGoUpload={() => setTab('upload')} />}
+            {tab === 'match' && <MatchPanel />}
+            {tab === 'requests' && <RequestsPanel auth={auth} onRequireAuth={openAuth} onUnauthorized={handleUnauthorized} />}
           </div>
         </main>
 
       </div>
+      {authModal.open && (
+        <AuthModal
+          apiBase={API}
+          reason={authModal.reason}
+          onSuccess={handleAuthSuccess}
+          onClose={() => setAuthModal({ open: false, reason: '' })}
+        />
+      )}
     </div>
-  )
-}
-
-// ============================================================
-// 0 · Work-in-progress placeholder
-// ============================================================
-// A tab that is not finished shows only this. No form, no buttons:
-// if a tab says work in progress it should not also hand you a form.
-function WipPanel({ title, blurb }) {
-  return (
-    <div className="card bezel"><div className="card-in wip-panel">
-      <h2>{title}</h2>
-      <img className="wip-note" src={wipNote} alt="This website is a work in progress. Check back soon." />
-      {blurb ? <p className="muted">{blurb}</p> : null}
-    </div></div>
   )
 }
 
@@ -533,7 +571,7 @@ function SizeBlock({ d, unit, onUnit, onChange, onMeasure }) {
 // ============================================================
 // 1 · Upload + AI panel
 // ============================================================
-function UploadPanel({ onGoMarket }) {
+function UploadPanel({ auth, onRequireAuth, onUnauthorized, onGoMarket }) {
   // file is the photo user dropped
   const [file, setFile] = useState(null)
   // preview is the image shown on screen before upload
@@ -568,7 +606,12 @@ function UploadPanel({ onGoMarket }) {
   const [thumbUrl, setThumbUrl] = useState('')
   // form has lat, lng, address, contractor.
   // no default point: "no location" is a real answer until the user sets one.
-  const [form, setForm] = useState({ lat: null, lng: null, address: '', contractor: '' })
+  const [form, setForm] = useState({ lat: null, lng: null, address: '', contractor: auth?.user?.name || '' })
+  useEffect(() => {
+    if (auth?.user?.name) {
+      setForm(s => (s.contractor ? s : { ...s, contractor: auth.user.name }))
+    }
+  }, [auth?.user?.name])
   // locSource says where location came from (photo EXIF, map, GPS, preset)
   const [locSource, setLocSource] = useState('')
   // saved is listings already published
@@ -770,6 +813,10 @@ function UploadPanel({ onGoMarket }) {
   // send confirmed detection to backend to create listing
   const confirm = async (d, i) => {
     if (saving[i]) return
+    if (!auth?.token) {
+      onRequireAuth('Sign in or create an account to publish listings.')
+      return
+    }
     // a cleared field is NaN, and the API refuses that with a 422. Catch it here
     // with a sentence instead of a generic "could not save".
     const qty = Number(d.quantity)
@@ -800,7 +847,12 @@ function UploadPanel({ onGoMarket }) {
       dimensions_label: describeDims(d.mode || 'area', d.dims) || null,
     }
     try {
-      const r = await fetch(`${API}/api/listings`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })
+      const r = await fetch(`${API}/api/listings`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${auth.token}` },
+        body: JSON.stringify(body),
+      })
+      if (r.status === 401) { onUnauthorized('Sign in to publish listings.'); return }
       if (!r.ok) { setError('Could not save that listing. Please try again.'); return }
       const j = await r.json()
       setSaved(s => [...s, j])
@@ -873,9 +925,12 @@ function UploadPanel({ onGoMarket }) {
             <span className="mono small muted">mobile: rear camera · GPS tag auto-read</span>
           </div>
           {loading && (
-            <div className="think" role="status" aria-label="AI thinking">
-              <div>{phase === 'exif' ? <span className="spin" /> : '✓ '}Photo location{exifNote && phase !== 'exif' ? ` — ${exifNote}` : '…'}</div>
-              <div>{phase === 'detect' ? <span className="spin" /> : phase === 'done' ? '✓ ' : '· '}Material detection (Wood · Bricks · Metal · Doors · Windows · Concrete)</div>
+            <div className="think-wrap">
+              <ScanIllustration />
+              <div className="think" role="status" aria-label="AI thinking">
+                <div>{phase === 'exif' ? <span className="spin" /> : '✓ '}Photo location{exifNote && phase !== 'exif' ? ` — ${exifNote}` : '…'}</div>
+                <div>{phase === 'detect' ? <span className="spin" /> : phase === 'done' ? '✓ ' : '· '}Material detection (Wood · Bricks · Metal · Doors · Windows · Concrete)</div>
+              </div>
             </div>
           )}
           {!loading && exifNote && <div className="mono small muted">{exifNote}</div>}
@@ -999,7 +1054,7 @@ function UploadPanel({ onGoMarket }) {
 // ============================================================
 // 2 · Marketplace + Map panel
 // ============================================================
-function MarketPanel({ onGoUpload }) {
+function MarketPanel({ auth, onRequireAuth, onUnauthorized, onGoUpload }) {
   // items is the list of listings from backend
   const [items, setItems] = useState([])
   // f has filters: search, material, condition, distance, location
@@ -1090,7 +1145,12 @@ function MarketPanel({ onGoUpload }) {
   }, [f.lat, f.lng])
 
   // reqForm has buyer name, type, message
-  const [reqForm, setReqForm] = useState({ buyer_name: '', buyer_type: 'Architect', message: '' })
+  const [reqForm, setReqForm] = useState({ buyer_name: auth?.user?.name || '', buyer_type: 'Architect', message: '' })
+  useEffect(() => {
+    if (auth?.user?.name) {
+      setReqForm(s => (s.buyer_name ? s : { ...s, buyer_name: auth.user.name }))
+    }
+  }, [auth?.user?.name])
   const [notice, setNotice] = useState('')
   const [reqError, setReqError] = useState('')
   // reqBusy stops a second tap creating a duplicate request
@@ -1103,21 +1163,31 @@ function MarketPanel({ onGoUpload }) {
   const [zoom, setZoom] = useState(null)
   const request = async (l) => {
     if (reqBusy) return
-    if (!reqForm.buyer_name.trim()) {
-      // the name field is at the top of the panel, a long scroll away on a
-      // phone, so the message says where it is and takes the user there
-      setReqError('Add your name in the buyer box at the top, then tap Request again.')
-      document.getElementById('buyer-name')?.scrollIntoView({ behavior: 'smooth', block: 'center' })
+    if (!auth?.token) {
+      onRequireAuth('Sign in or create an account to request materials.')
       return
     }
     setReqError('')
+    setNotice('')
     setReqBusy(true)
     try {
       const r = await fetch(`${API}/api/requests`, {
-        method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ listing_id: l.id, ...reqForm, quantity: l.quantity }),
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${auth.token}` },
+        body: JSON.stringify({
+          listing_id: l.id,
+          buyer_name: reqForm.buyer_name.trim() || auth.user.name,
+          buyer_type: reqForm.buyer_type,
+          message: reqForm.message,
+          quantity: l.quantity,
+        }),
       })
-      if (!r.ok) { setReqError('Could not save that request. Please try again.'); return }
+      if (r.status === 401) { onUnauthorized('Sign in to send a material request.'); return }
+      if (!r.ok) {
+        const err = await r.json().catch(() => ({}))
+        setReqError(err.detail || 'Could not save that request. Please try again.')
+        return
+      }
       setNotice(`Requested: ${l.title}. Saved for the contractor.`)
     } catch {
       setReqError('Could not reach the server. That request was not saved.')
@@ -1126,12 +1196,23 @@ function MarketPanel({ onGoUpload }) {
     }
   }
 
-  // the contractor removes their own listing. there is no auth yet, so anyone
-  // can tap this, which is honest for an MVP and wrong for a launch.
+  // Only the listing owner can remove their own listing.
   const remove = async (l) => {
+    if (!auth?.token) {
+      onRequireAuth('Sign in to remove your listing.')
+      return
+    }
     setDelError('')
-    const r = await fetch(`${API}/api/listings/${l.id}`, { method: 'DELETE' })
-    if (!r.ok) { setDelError('Could not remove that listing. Try again.'); return }
+    const r = await fetch(`${API}/api/listings/${l.id}`, {
+      method: 'DELETE',
+      headers: { Authorization: `Bearer ${auth.token}` },
+    })
+    if (r.status === 401) { onUnauthorized('Sign in to remove your listing.'); return }
+    if (!r.ok) {
+      const err = await r.json().catch(() => ({}))
+      setDelError(err.detail || 'Could not remove that listing. Try again.')
+      return
+    }
     setPendingDel(null)
     setZoom(null)
     setNotice(`Removed: ${l.title}. Its photo goes too if nothing else uses it.`)
@@ -1201,14 +1282,20 @@ function MarketPanel({ onGoUpload }) {
                 {l.confidence != null ? ` · AI ${Math.round(l.confidence * 100)}%` : ''}
               </div>
               <div className="l-acts">
-                <button className="cta ghost sm" onClick={() => request(l)} disabled={reqBusy}>{reqBusy ? 'Sending…' : 'Request material'}<span className="cta-ic">→</span></button>
-                {pendingDel === l.id ? (
+                {auth?.user && l.owner_id === auth.user.id ? (
                   <>
-                    <button className="cta sm" onClick={() => remove(l)}>Tap again to remove<span className="cta-ic">✕</span></button>
-                    <button className="cta ghost sm" onClick={() => setPendingDel(null)}>Keep</button>
+                    <span className="tag own">Your listing</span>
+                    {pendingDel === l.id ? (
+                      <>
+                        <button className="cta sm" onClick={() => remove(l)}>Tap again to remove<span className="cta-ic">✕</span></button>
+                        <button className="cta ghost sm" onClick={() => setPendingDel(null)}>Keep</button>
+                      </>
+                    ) : (
+                      <button className="cta ghost sm" onClick={() => setPendingDel(l.id)} aria-label={`Remove ${l.title}`}>Remove<span className="cta-ic">✕</span></button>
+                    )}
                   </>
                 ) : (
-                  <button className="cta ghost sm" onClick={() => setPendingDel(l.id)} aria-label={`Remove ${l.title}`}>Remove<span className="cta-ic">✕</span></button>
+                  <button className="cta ghost sm" onClick={() => request(l)} disabled={reqBusy}>{reqBusy ? 'Sending…' : 'Request material'}<span className="cta-ic">→</span></button>
                 )}
               </div>
             </div></div>
@@ -1236,8 +1323,6 @@ function MarketPanel({ onGoUpload }) {
 // ============================================================
 // 3 · Smart Match panel
 // ============================================================
-// Not rendered while the tab is work in progress: WipPanel stands in.
-// Swap the render back in the tab tree when the ranking UI is finished.
 function MatchPanel() {
   // q has what buyer is looking for: material, qty, location, condition, distance
   // no default point: matching without knowing where the buyer is would rank
@@ -1247,17 +1332,42 @@ function MatchPanel() {
   const [res, setRes] = useState([])
   // mats is material names for dropdown
   const [mats, setMats] = useState([])
+  const [matchError, setMatchError] = useState('')
 
-  const run = async () => {
+  const run = async (override) => {
+    const cur = override || q
+    if (cur.lat == null || cur.lng == null) {
+      setMatchError('Pick a buyer location first to score distances.')
+      return
+    }
+    setMatchError('')
     const r = await fetch(`${API}/api/match`, {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       // Number(null) is 0, which would silently mean the Gulf of Guinea
-      body: JSON.stringify({ ...q, quantity: Number(q.quantity), max_distance_km: Number(q.max_distance_km) }),
+      body: JSON.stringify({ ...cur, quantity: Number(cur.quantity), max_distance_km: Number(cur.max_distance_km) }),
     })
+    if (!r.ok) {
+      setMatchError('Could not run matching. Check inputs and try again.')
+      return
+    }
     const j = await r.json()
     setRes(j.results || [])
   }
-  useEffect(() => { run() }, [])
+  useEffect(() => {
+    let live = true
+    readDeviceLocation()
+      .then((p) => {
+        if (!live) return
+        setQ(s => {
+          if (s.lat != null && s.lng != null) return s
+          const next = { ...s, lat: p.lat, lng: p.lng, source: 'device GPS' }
+          run(next)
+          return next
+        })
+      })
+      .catch(() => {})
+    return () => { live = false }
+  }, [])
   useEffect(() => { fetch(`${API}/api/materials`).then(r => r.json()).then(j => setMats(j.map(m => m.name))).catch(() => {}) }, [])
 
   return (
@@ -1274,8 +1384,9 @@ function MatchPanel() {
           {['Excellent', 'Good', 'Fair', 'Poor'].map(c => <option key={c}>{c}</option>)}
         </select></label>
         <label>Within km<input type="number" value={q.max_distance_km} onChange={e => setQ({ ...q, max_distance_km: e.target.value })} /></label>
-        <button className="cta sm" onClick={run}>Find matches<span className="cta-ic">✦</span></button>
+        <button className="cta sm" onClick={() => run()}>Find matches<span className="cta-ic">✦</span></button>
       </div>
+      {matchError && <div className="err" role="alert">{matchError}</div>}
       <div className="match-list">
         {res.map(r => (
           <div key={r.id} className="match-row">
@@ -1293,37 +1404,123 @@ function MatchPanel() {
 // ============================================================
 // 4 · Requests panel
 // ============================================================
-// Not rendered while the tab is work in progress: WipPanel stands in.
-function RequestsPanel() {
-  // rows is all buyer requests
+function RequestsPanel({ auth, onRequireAuth, onUnauthorized }) {
   const [rows, setRows] = useState([])
-  useEffect(() => { fetch(`${API}/api/requests`).then(r => r.json()).then(setRows) }, [])
+  const [view, setView] = useState('incoming')
+  const [loading, setLoading] = useState(false)
+  const [error, setError] = useState('')
+
+  useEffect(() => {
+    if (!auth?.token) {
+      setRows([])
+      setError('')
+      return
+    }
+    let alive = true
+    setLoading(true)
+    setError('')
+    fetch(`${API}/api/requests`, {
+      headers: { Authorization: `Bearer ${auth.token}` },
+    })
+      .then(async r => {
+        if (r.status === 401) { onUnauthorized('Sign in to view your requests.'); return null }
+        if (!r.ok) throw new Error(String(r.status))
+        return r.json()
+      })
+      .then(data => { if (alive && Array.isArray(data)) setRows(data) })
+      .catch(() => { if (alive) setError('Could not load requests. Try again.') })
+      .finally(() => { if (alive) setLoading(false) })
+    return () => { alive = false }
+  }, [auth?.token])
+
   const setStatus = async (id, status) => {
+    if (!auth?.token) { onRequireAuth('Sign in to update request status.'); return }
+    setError('')
     const r = await fetch(`${API}/api/requests/${id}`, {
-      method: 'PATCH', headers: { 'Content-Type': 'application/json' },
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${auth.token}` },
       body: JSON.stringify({ status }),
     })
+    if (r.status === 401) { onUnauthorized('Sign in to update request status.'); return }
+    if (!r.ok) {
+      const err = await r.json().catch(() => ({}))
+      setError(err.detail || 'Could not update request status.')
+      return
+    }
     const j = await r.json()
-    setRows(rows => rows.map(x => x.id === id ? j : x))
+    setRows(prev => prev.map(x => x.id === id ? j : x))
   }
+
+  if (!auth?.token) {
+    return (
+      <div className="card bezel"><div className="card-in">
+        <h2>Requests</h2>
+        <p className="muted">Sign in to manage incoming buyer inquiries on your listings or track requests you have sent.</p>
+        <button type="button" className="cta sm" onClick={() => onRequireAuth('Sign in to view incoming and sent requests.')}>
+          Sign In<span className="cta-ic">→</span>
+        </button>
+      </div></div>
+    )
+  }
+
+  const incoming = rows.filter(r => r.direction === 'incoming')
+  const outgoing = rows.filter(r => r.direction === 'outgoing')
+  const shown = view === 'incoming' ? incoming : outgoing
+  const statusTagClass = (s) => (s === 'accepted' ? 'tag ok' : s === 'declined' ? 'tag bad' : 'tag')
+
   return (
     <div className="card bezel"><div className="card-in">
-      <h2>Buyer requests</h2>
-      <p className="muted">Buyer clicks "Request Material" → contractor accepts or declines here.</p>
-      {rows.length === 0 && <div className="empty">No requests yet. Request something from the Marketplace.</div>}
-      {rows.map(r => (
-        <div key={r.id} className="match-row">
-          <span className="tag">{r.status}</span>
-          <div><b>{r.listing_title}</b><div className="muted small">{r.buyer_name} ({r.buyer_type}) · {r.quantity} units · "{r.message || '—'}" · contractor: {r.contractor}</div></div>
-          {r.status === 'pending' ? (
-            <span>
-              <button type="button" className="cta sm" onClick={() => setStatus(r.id, 'accepted')}>Accept</button>
-              {' '}
-              <button type="button" className="cta sm ghost" onClick={() => setStatus(r.id, 'declined')}>Decline</button>
-            </span>
-          ) : <span className="mono small">{r.id}</span>}
+      <div className="req-head">
+        <h2>{view === 'incoming' ? 'Incoming requests' : 'My sent requests'}</h2>
+        <div className="unit-toggle" role="tablist" aria-label="Request direction">
+          <button
+            type="button" role="tab" aria-selected={view === 'incoming'}
+            className={view === 'incoming' ? 'on' : ''}
+            onClick={() => setView('incoming')}
+          >Incoming ({incoming.length})</button>
+          <button
+            type="button" role="tab" aria-selected={view === 'outgoing'}
+            className={view === 'outgoing' ? 'on' : ''}
+            onClick={() => setView('outgoing')}
+          >My Sent ({outgoing.length})</button>
         </div>
-      ))}
+      </div>
+      <p className="muted">
+        {view === 'incoming'
+          ? 'Inquiries on listings you published. Accepting automatically updates listing inventory.'
+          : 'Material requests you have sent to other contractors.'}
+      </p>
+      {error && <div className="err" role="alert">{error}</div>}
+      {loading && <div className="skel"><i /><i /></div>}
+      {!loading && shown.length === 0 && (
+        <div className="empty">
+          {view === 'incoming'
+            ? 'No incoming requests yet for your listings.'
+            : 'You have not sent any material requests yet.'}
+        </div>
+      )}
+      <div className="match-list">
+        {shown.map(r => (
+          <div key={r.id} className="match-row">
+            <span className={statusTagClass(r.status)}>{r.status}</span>
+            <div>
+              <b>{r.listing_title}</b>
+              <div className="muted small">
+                {view === 'incoming'
+                  ? `${r.buyer_name} (${r.buyer_type}) · ${r.quantity} units · "${r.message || '—'}"`
+                  : `Contractor: ${r.contractor || '—'} · ${r.quantity} units · "${r.message || '—'}"`}
+              </div>
+            </div>
+            {view === 'incoming' && r.status === 'pending' ? (
+              <span>
+                <button type="button" className="cta sm" onClick={() => setStatus(r.id, 'accepted')}>Accept</button>
+                {' '}
+                <button type="button" className="cta sm ghost" onClick={() => setStatus(r.id, 'declined')}>Decline</button>
+              </span>
+            ) : <span className="mono small">{r.id}</span>}
+          </div>
+        ))}
+      </div>
     </div></div>
   )
 }

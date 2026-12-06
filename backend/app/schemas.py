@@ -101,7 +101,7 @@ class MatchRequest(BaseModel):
 
 class BuyerRequest(BaseModel):
     listing_id: str = Field(min_length=1, max_length=40)
-    buyer_name: str = Field(min_length=1, max_length=80)
+    buyer_name: Optional[str] = Field(default=None, max_length=80)
     buyer_type: str = Field(default="Architect", max_length=40)
     quantity: Optional[float] = Field(default=None, gt=0, le=MAX_QUANTITY)
     message: str = Field(default="", max_length=1000)
@@ -109,3 +109,38 @@ class BuyerRequest(BaseModel):
 
 class RequestPatch(BaseModel):
     status: REQUEST_STATUS
+
+
+EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+
+
+class RegisterRequest(BaseModel):
+    name: str = Field(min_length=1, max_length=80)
+    email: str = Field(min_length=3, max_length=160)
+    password: str = Field(min_length=6, max_length=128)
+
+    @field_validator("name")
+    @classmethod
+    def clean_name(cls, v):
+        cleaned = v.strip()
+        if not cleaned:
+            raise ValueError("Name is required")
+        return cleaned
+
+    @field_validator("email")
+    @classmethod
+    def clean_email(cls, v):
+        cleaned = v.strip().lower()
+        if not EMAIL_RE.match(cleaned):
+            raise ValueError("Enter a valid email address")
+        return cleaned
+
+
+class LoginRequest(BaseModel):
+    email: str = Field(min_length=3, max_length=160)
+    password: str = Field(min_length=1, max_length=128)
+
+    @field_validator("email")
+    @classmethod
+    def clean_email(cls, v):
+        return v.strip().lower()

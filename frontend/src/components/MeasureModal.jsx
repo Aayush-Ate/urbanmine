@@ -1,33 +1,55 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
-import { REFERENCES, fmtFeet, fmtMetres, perpendicularPx } from '../lib/measureMath.js'
+import {
+  RECTANGLES, REFERENCES, fmtFeet, fmtMetres, perpendicularPx, planeMm,
+  planePerpendicularMm, quadOk, rectHomography,
+} from '../lib/measureMath.js'
 
-// MeasureModal is a photo ruler: a known object sets the scale, then two taps
-// give a length. It is the closest a web page gets to the iPhone Measure app --
-// a browser cannot reach LiDAR or ARKit, so a reference object replaces them.
+// MeasureModal is a photo ruler with two ways to set the scale.
 //
-// The ends stay draggable. After a line is placed you can drag either end and
-// the number follows your finger, which is what makes it feel live instead of
-// like typing numbers into a form.
+// Flat (2 taps): a known length in the photo, measured across the image. Sound
+// only while the lens is square to the face, because a tilted camera compresses
+// the far side. That is how a 30 cm slab came out as metres.
+//
+// Corners (4 taps): four corners of a known rectangle lying on the surface.
+// Those four points define the surface, so a length comes back in millimetres
+// whatever the camera angle. This is the mode to use, and the default.
 //
 // Points are stored as fractions of the image, so a resize never moves them.
 const HIT = 0.035 // how near (as a fraction of the image) counts as grabbing an end
+// A scale line this small on the photo is almost always a tiny distant object
+// or a slip of the finger, and it is what turned a 30 cm slab into "5 m". The
+// threshold sits above HIT on purpose: taps closer than HIT drag the first
+// point instead of making a line, so anything below that can never be a scale.
+const MIN_CALIB_FRAC = 0.06 // of the image diagonal
+const CORNER_NAMES = ['top-left', 'top-right', 'bottom-right', 'bottom-left']
 
 export default function MeasureModal({ src, material, mode, calib, onCalib, initial, onApply, onClose }) {
   const imgRef = useRef(null)
   const [step, setStep] = useState(calib ? 'length' : 'calibrate')
-  const [refId, setRefId] = useState('brick-190')
+  // 'plane' is the default: four corners beat two taps on a real site photo.
+  const [method, setMethod] = useState(calib?.method === 'flat' ? 'flat' : 'plane')
+  // flat calibration: { mmPerPx, refMm, frameMm }
+  const [ref, setRef] = useState(calib?.method === 'flat' ? calib : null)
+  // plane calibration: the four image corners of the known rectangle
+  const [corners, setCorners] = useState(calib?.method === 'plane' ? (calib.corners || []) : [])
+  const [rectId, setRectId] = useState(calib?.method === 'plane' ? (calib.refId || 'a4') : 'a4')
+  const [customW, setCustomW] = useState('')
+  const [customH, setCustomH] = useState('')
+  // flat calibration inputs
+  const [refId, setRefId] = useState('')
   const [customLength, setCustomLength] = useState('')
   const [customUnit, setCustomUnit] = useState('mm')
   const [pending, setPending] = useState([])
-  const [ref, setRef] = useState(calib || null)
   const [length, setLength] = useState(initial?.length_mm ? initial.length_mm : null)
   const [width, setWidth] = useState(initial?.width_mm ? initial.width_mm : null)
   const [lengthLine, setLengthLine] = useState(null)
   const [widthLine, setWidthLine] = useState(null)
-  // drag names the end under the finger: 'length-a', 'length-b', 'width-a' or 'pending'
+  // drag names the end under the finger: 'length-a', 'length-b', 'width-a',
+  // 'corner-2' or 'pending'
   const [drag, setDrag] = useState(null)
   // cursor follows the pointer so a half-drawn line shows a running measurement
   const [cursor, setCursor] = useState(null)
+  const [calibErr, setCalibErr] = useState('')
 
   useEffect(() => {
     const onKey = (e) => { if (e.key === 'Escape') onClose() }
@@ -35,17 +57,38 @@ export default function MeasureModal({ src, material, mode, calib, onCalib, init
     return () => window.removeEventListener('keydown', onKey)
   }, [onClose])
 
+  // The rectangle in millimetres. Its own size is the scale, so this is the one
+  // number the user has to know for certain.
+  const rect = useMemo(() => {
+    if (rectId === 'custom') {
+      const w = Number(customW)
+      const h = Number(customH)
+      return { id: 'custom', label: 'your rectangle', w: w > 0 ? w : 0, h: h > 0 ? h : 0 }
+    }
+    return RECTANGLES.find(r => r.id === rectId) || RECTANGLES[0]
+  }, [rectId, customW, customH])
+
+  // The homography is the whole point: image fractions -> millimetres on the
+  // surface. Null while the corners are incomplete or crossed over.
+  const planeH = useMemo(() => {
+    if (method !== 'plane' || corners.length < 4 || !(rect.w > 0) || !(rect.h > 0)) return null
+    return quadOk(corners) ? rectHomography(corners, rect.w, rect.h) : null
+  }, [method, corners, rect.w, rect.h])
+
   // A custom reference is typed in whatever the tape said. Millimetres are the
   // only unit the maths uses, so convert here instead of trusting the number.
   const UNIT_MM = { mm: 1, cm: 10, in: 25.4 }
   const customMm = Number(customLength) * (UNIT_MM[customUnit] || 1)
-  const refMm = refId === 'custom'
+  const flatRefMm = refId === 'custom'
     ? (Number.isFinite(customMm) && customMm > 0 ? customMm : 0)
     : (REFERENCES.find(r => r.id === refId)?.mm || 0)
-  // A zero reference silently produces a useless scale, so say why nothing
-  // happens rather than ignoring the taps.
-  const scaleReady = refMm > 0
+  const flatRefLabel = REFERENCES.find(r => r.id === refId)?.label || 'reference'
   const mmPerPx = ref?.mmPerPx || 0
+  // Flat mode is ready once a length is chosen (and stays ready after it has
+  // been calibrated); plane mode once the four corners form a real surface.
+  const scaleReady = method === 'plane'
+    ? Boolean(planeH)
+    : Boolean(flatRefMm > 0 || mmPerPx > 0)
 
   // Pixel distance in the original photo, not on screen, so the scale holds at
   // any zoom or window size.
@@ -56,12 +99,22 @@ export default function MeasureModal({ src, material, mode, calib, onCalib, init
     const dy = (b.y - a.y) * img.naturalHeight
     return Math.hypot(dx, dy)
   }
-  const mmOf = (line) => (line && mmPerPx > 0 ? Math.round(measureOf(line.a, line.b) * mmPerPx) : 0)
+  const mmOf = (line) => {
+    if (!line) return 0
+    if (method === 'plane') return planeH ? Math.round(planeMm(planeH, line.a, line.b)) : 0
+    return mmPerPx > 0 ? Math.round(measureOf(line.a, line.b) * mmPerPx) : 0
+  }
   // Width is measured across the length, not along the drag, so a slanted line
-  // does not overstate the pile. Same pixel space as measureOf, on natural size.
+  // does not overstate the pile. On the plane this is done in millimetres; on a
+  // flat photo it is the same perpendicular in pixel space.
   const widthMmOf = (lenLine, widLine) => {
+    if (!widLine) return 0
+    if (method === 'plane') {
+      if (!planeH || !lenLine) return planeH ? Math.round(planeMm(planeH, widLine.a, widLine.b)) : 0
+      return Math.round(planePerpendicularMm(planeH, lenLine, widLine))
+    }
     const img = imgRef.current
-    if (!img || img.naturalWidth === 0 || !widLine || mmPerPx <= 0) return 0
+    if (!img || img.naturalWidth === 0 || mmPerPx <= 0) return 0
     const sx = img.naturalWidth
     const sy = img.naturalHeight
     const scaled = (l) => ({ a: { x: l.a.x * sx, y: l.a.y * sy }, b: { x: l.b.x * sx, y: l.b.y * sy } })
@@ -81,11 +134,13 @@ export default function MeasureModal({ src, material, mode, calib, onCalib, init
   }
 
   // Ends already on the photo, so a touch near one grabs it instead of starting
-  // a new line. This is the whole "drag the dot" interaction.
+  // a new line. This is the whole "drag the dot" interaction, and it is how a
+  // mis-tapped corner is fixed without starting over.
   const nearestEnd = (p) => {
     const ends = []
     if (lengthLine) ends.push({ id: 'length-a', p: lengthLine.a }, { id: 'length-b', p: lengthLine.b })
     if (widthLine) ends.push({ id: 'width-a', p: widthLine.a }, { id: 'width-b', p: widthLine.b })
+    if (method === 'plane') corners.forEach((c, i) => ends.push({ id: `corner-${i}`, p: c }))
     if (pending.length === 1) ends.push({ id: 'pending', p: pending[0] })
     let hit = null
     let best = HIT
@@ -96,8 +151,38 @@ export default function MeasureModal({ src, material, mode, calib, onCalib, init
     return hit
   }
 
+  // A new set of corners changes every number on the photo, so the lines are
+  // re-measured rather than left stale. Invalid corners only raise the error.
+  const commitPlane = (next) => {
+    if (!(rect.w > 0 && rect.h > 0)) {
+      setCalibErr('Type the rectangle width and height first.')
+      return false
+    }
+    if (!quadOk(next)) {
+      setCalibErr('Those corners cross over or cover too little of the photo. Drag one to fix it, or retake.')
+      return false
+    }
+    const H = rectHomography(next, rect.w, rect.h)
+    if (!H) {
+      setCalibErr('Could not read a surface from those corners — drag them to the rectangle’s real corners.')
+      return false
+    }
+    setCalibErr('')
+    onCalib({ method: 'plane', H, corners: next, refW: rect.w, refH: rect.h, refId: rect.id, refLabel: rect.label })
+    if (lengthLine) setLength(Math.round(planeMm(H, lengthLine.a, lengthLine.b)))
+    if (lengthLine && widthLine) setWidth(Math.round(planePerpendicularMm(H, lengthLine, widthLine)))
+    return true
+  }
+
   const moveTo = (id, p) => {
     if (id === 'pending') { setPending([p]); return }
+    if (id.startsWith('corner-')) {
+      const i = Number(id.slice(7))
+      const next = corners.map((c, j) => (j === i ? p : c))
+      setCorners(next)
+      if (next.length === 4) commitPlane(next)
+      return
+    }
     if (id === 'length-a' || id === 'length-b') {
       const next = { ...lengthLine, [id === 'length-a' ? 'a' : 'b']: p }
       setLengthLine(next)
@@ -112,6 +197,26 @@ export default function MeasureModal({ src, material, mode, calib, onCalib, init
 
   // Second tap: the scale is set, or the line is committed.
   const tapAt = (p) => {
+    if (step === 'calibrate' && method === 'plane') {
+      if (!(rect.w > 0 && rect.h > 0)) {
+        setCalibErr('Type the rectangle width and height first.')
+        return
+      }
+      if (corners.length >= 4) {
+        setCalibErr('Four corners are placed. Drag one to fix it, or tap Retake corners.')
+        return
+      }
+      const next = [...corners, p]
+      setCorners(next)
+      setCalibErr('')
+      if (next.length === 4) {
+        // The copy is for people whose photo has nothing rectangular in it —
+        // better to say so than to hand them a wrong number.
+        if (commitPlane(next)) setStep('length')
+      }
+      return
+    }
+
     if (pending.length === 0) { setPending([p]); return }
     const a = pending[0]
     setPending([])
@@ -119,16 +224,24 @@ export default function MeasureModal({ src, material, mode, calib, onCalib, init
     if (px < 4) return // a slip of the finger, not a measurement
 
     if (step === 'calibrate') {
-      if (!scaleReady) return
-      const next = { mmPerPx: refMm / px, refMm }
+      if (!scaleReady || method !== 'flat') return
+      const img = imgRef.current
+      const diag = img ? Math.hypot(img.naturalWidth, img.naturalHeight) : 0
+      if (diag > 0 && px < diag * MIN_CALIB_FRAC) {
+        setCalibErr('That line covers too little of the photo to scale from — pick a bigger object, like a door or sheet.')
+        return
+      }
+      // The frame width makes a bad scale obvious: "photo ≈ 6.5 m wide" next to
+      // a close-up of one slab is the user's cue to recalibrate.
+      const next = { method: 'flat', mmPerPx: flatRefMm / px, refMm: flatRefMm, frameMm: Math.round(flatRefMm * (img ? img.naturalWidth : 0) / px) }
       setRef(next)
       onCalib(next)
+      setCalibErr('')
       setStep('length')
       return
     }
-    const mm = Math.round(px * mmPerPx)
     if (step === 'length') {
-      setLength(mm)
+      setLength(mmOf({ a, b: p }))
       setLengthLine({ a, b: p })
       setStep(mode === 'length' ? 'done' : 'width')
       return
@@ -167,38 +280,67 @@ export default function MeasureModal({ src, material, mode, calib, onCalib, init
   }
 
   const undo = () => {
+    if (method === 'plane' && step === 'calibrate' && corners.length) {
+      setCorners(corners.slice(0, -1))
+      setCalibErr('')
+      return
+    }
     if (pending.length) { setPending([]); return }
     if (step === 'width') { setWidth(null); setWidthLine(null); setStep('length'); return }
     if (step === 'done') {
       if (width) { setWidth(null); setWidthLine(null); setStep('width'); return }
       setLength(null); setLengthLine(null); setStep('length'); return
     }
-    if (step === 'length' && ref) { setStep('calibrate'); return }
+    if (step === 'length' && scaleReady) { setStep('calibrate'); return }
   }
 
+  // A new scale makes every measured line wrong, so they go too. Keeping them
+  // would let "Use size" apply a length taken at the old scale.
   const recalibrate = () => {
-    // a new scale makes every measured line wrong, so they go too. Keeping them
-    // would let "Use size" apply a length taken at the old scale.
     setRef(null)
+    setCorners([])
     onCalib(null)
     setStep('calibrate')
     setPending([])
     setLength(null); setLengthLine(null)
     setWidth(null); setWidthLine(null)
+    setCalibErr('')
   }
 
-  const ready = length > 0 && (mode === 'length' || width > 0)
+  const switchMethod = (next) => {
+    if (next === method) return
+    setMethod(next)
+    setRef(null)
+    setCorners([])
+    onCalib(null)
+    setStep('calibrate')
+    setPending([])
+    setLength(null); setLengthLine(null)
+    setWidth(null); setWidthLine(null)
+    setCalibErr('')
+  }
+
+  // A dragged corner can invalidate the surface; stale millimetres from the
+  // previous homography must not become a listing size.
+  const ready = scaleReady && length > 0 && (mode === 'length' || width > 0)
 
   const instruction = useMemo(() => {
     if (step === 'calibrate') {
+      if (method === 'plane') {
+        if (!(rect.w > 0 && rect.h > 0)) return 'Type the rectangle’s real width and height.'
+        if (corners.length === 0) return `Tap the four corners of the ${rect.label.toLowerCase()} in order, starting top-left.`
+        if (corners.length < 4) return `Corner ${corners.length + 1} of 4 — next is the ${CORNER_NAMES[corners.length]}.`
+        return 'Drag a corner until the outline sits on the rectangle.'
+      }
+      if (!refId) return 'Choose the known length you measured in the photo.'
       return scaleReady
-        ? 'Tap the two ends of the known object.'
+        ? `Tap the two ends of the ${flatRefLabel.toLowerCase()} in the photo.`
         : 'Type the real length of the reference object first.'
     }
-    if (step === 'length') return `Tap the two ends of the ${material.toLowerCase()}, then drag an end to fine-tune.`
+    if (step === 'length') return `Tap the two ends of the ${material.toLowerCase()}${method === 'plane' ? ' on the same surface as the rectangle' : ''}, then drag an end to fine-tune.`
     if (step === 'width') return 'Now tap across the width.'
     return 'Size measured. Drag an end to adjust, or tap Undo to redo a line.'
-  }, [step, material, scaleReady])
+  }, [step, method, material, scaleReady, refId, flatRefLabel, rect, corners])
 
   const line = (l, dashed) => l && (
     <line x1={l.a.x} y1={l.a.y} x2={l.b.x} y2={l.b.y} stroke="#ffd400" strokeWidth="1.6"
@@ -221,6 +363,7 @@ export default function MeasureModal({ src, material, mode, calib, onCalib, init
   // A line being dragged, or one half-drawn, reads out live.
   const preview = pending.length === 1 && cursor ? { a: pending[0], b: cursor } : null
   const previewMm = mmOf(preview)
+  const showCorners = method === 'plane' && corners.length > 0
 
   return (
     <div className="crop-modal measure-modal" role="dialog" aria-modal="true"
@@ -233,6 +376,15 @@ export default function MeasureModal({ src, material, mode, calib, onCalib, init
             <img ref={imgRef} src={src} alt={`${material} photo with the measuring points`}
               onDragStart={e => e.preventDefault()} draggable="false" />
             <svg className="measure-svg" viewBox="0 0 1 1" preserveAspectRatio="none" aria-hidden="true">
+              {showCorners && corners.length >= 2 && (
+                <polygon points={corners.map(c => `${c.x},${c.y}`).join(' ')}
+                  fill="rgba(90,209,255,0.08)" stroke="#5ad1ff" strokeWidth="1.2"
+                  vectorEffect="non-scaling-stroke" strokeDasharray={corners.length < 4 ? '5 4' : 'none'} />
+              )}
+              {showCorners && corners.map((c, i) => (
+                <circle key={i} cx={c.x} cy={c.y} r="0.011" fill="#5ad1ff" stroke="#101010" strokeWidth="0.004"
+                  vectorEffect="non-scaling-stroke" />
+              ))}
               {line(lengthLine)}
               {line(widthLine)}
               {preview && line(preview, true)}
@@ -240,6 +392,9 @@ export default function MeasureModal({ src, material, mode, calib, onCalib, init
               {end(widthLine?.a)}{end(widthLine?.b)}
               {pending.length === 1 && end(pending[0])}
             </svg>
+            {showCorners && corners.map((c, i) => (
+              <span key={i} className="measure-corner-no" style={{ left: `${c.x * 100}%`, top: `${c.y * 100}%` }}>{i + 1}</span>
+            ))}
             {lengthLine && label(lengthLine, `${fmtMetres(length)} · ${fmtFeet(length)}`)}
             {widthLine && label(widthLine, `${fmtMetres(width)} · ${fmtFeet(width)}`)}
             {preview && previewMm > 0 && label(preview, `${fmtMetres(previewMm)} · ${fmtFeet(previewMm)}`)}
@@ -254,37 +409,91 @@ export default function MeasureModal({ src, material, mode, calib, onCalib, init
 
         {step === 'calibrate' ? (
           <div className="measure-ref">
-            <label>Known length
-              <select value={refId} onChange={e => setRefId(e.target.value)}>
-                {REFERENCES.map(r => <option key={r.id} value={r.id}>{r.label}</option>)}
-                <option value="custom">Custom length…</option>
-              </select>
-            </label>
-            {refId === 'custom' && (
-              <div className="measure-custom">
-                <label>Reference length
-                  <input type="number" min="0" step="0.1" inputMode="decimal" value={customLength}
-                    placeholder="e.g. 400" onChange={e => setCustomLength(e.target.value)} />
-                </label>
-                <label>Unit
-                  <select value={customUnit} onChange={e => setCustomUnit(e.target.value)}>
-                    <option value="mm">mm</option>
-                    <option value="cm">cm</option>
-                    <option value="in">inch</option>
+            <div className="measure-methods" role="group" aria-label="How the photo was taken">
+              <button type="button" className={method === 'plane' ? 'mstep on' : 'mstep'} onClick={() => switchMethod('plane')}>
+                4 corners · any angle
+              </button>
+              <button type="button" className={method === 'flat' ? 'mstep on' : 'mstep'} onClick={() => switchMethod('flat')}>
+                2 taps · phone square to the face
+              </button>
+            </div>
+
+            {method === 'plane' ? (
+              <>
+                <label>Known rectangle on the surface
+                  <select value={rectId} onChange={e => { setRectId(e.target.value); setCorners([]); setCalibErr('') }}>
+                    {RECTANGLES.map(r => <option key={r.id} value={r.id}>{r.label}</option>)}
+                    <option value="custom">Custom rectangle…</option>
                   </select>
                 </label>
-                {!scaleReady && customLength !== '' && (
-                  <span className="err" role="alert">Type a length above zero.</span>
+                {rectId === 'custom' && (
+                  <div className="measure-custom">
+                    <label>Width
+                      <input type="number" min="0" step="1" inputMode="decimal" value={customW}
+                        placeholder="e.g. 300" onChange={e => setCustomW(e.target.value)} />
+                    </label>
+                    <label>Height
+                      <input type="number" min="0" step="1" inputMode="decimal" value={customH}
+                        placeholder="e.g. 200" onChange={e => setCustomH(e.target.value)} />
+                    </label>
+                    <span className="mono small muted">mm</span>
+                    {(customW !== '' || customH !== '') && !(rect.w > 0 && rect.h > 0) && (
+                      <span className="err" role="alert">Both sides must be above zero.</span>
+                    )}
+                  </div>
                 )}
-              </div>
+                <span className="mono small muted">
+                  {corners.length === 0
+                    ? 'Lay an A4 sheet, tile or brick face on the surface you are measuring — it does not have to be the whole object.'
+                    : `${corners.length} of 4 corners · ${rect.w} × ${rect.h} mm`}
+                </span>
+                {corners.length > 0 && (
+                  <button type="button" className="crop-toggle" onClick={() => { setCorners([]); setCalibErr('') }}>Retake corners</button>
+                )}
+                {calibErr && <span className="err" role="alert">{calibErr}</span>}
+              </>
+            ) : (
+              <>
+                <label>Known length
+                  <select value={refId} onChange={e => { setRefId(e.target.value); setCalibErr('') }}>
+                    <option value="" disabled>Choose a reference…</option>
+                    {REFERENCES.map(r => <option key={r.id} value={r.id}>{r.label}</option>)}
+                    <option value="custom">Custom length…</option>
+                  </select>
+                </label>
+                {refId === 'custom' && (
+                  <div className="measure-custom">
+                    <label>Reference length
+                      <input type="number" min="0" step="0.1" inputMode="decimal" value={customLength}
+                        placeholder="e.g. 400" onChange={e => setCustomLength(e.target.value)} />
+                    </label>
+                    <label>Unit
+                      <select value={customUnit} onChange={e => setCustomUnit(e.target.value)}>
+                        <option value="mm">mm</option>
+                        <option value="cm">cm</option>
+                        <option value="in">inch</option>
+                      </select>
+                    </label>
+                    {!flatRefMm && customLength !== '' && (
+                      <span className="err" role="alert">Type a length above zero.</span>
+                    )}
+                  </div>
+                )}
+                <span className="mono small muted">
+                  A brick, tile or sheet in the photo works best. Only exact with the phone square to the face — switch to 4 corners if you shot at an angle.
+                </span>
+                {calibErr && <span className="err" role="alert">{calibErr}</span>}
+              </>
             )}
-            <span className="mono small muted">A brick, tile or sheet in the photo works best.</span>
           </div>
         ) : (
           <div className="measure-ref">
             <span className="mono small muted">
-              Scale: {(ref?.mmPerPx ? ref.mmPerPx : 0).toFixed(2)} mm per pixel · reference {ref?.refMm} mm
+              {method === 'plane'
+                ? `Surface set by a ${rect.w} × ${rect.h} mm ${(rect.label || 'rectangle').replace(/ — .*/, '')} · ${corners.length} corners`
+                : `Scale: ${mmPerPx.toFixed(2)} mm per pixel · reference ${ref?.refMm} mm${ref?.frameMm ? ` · photo ≈ ${fmtMetres(ref.frameMm)} wide` : ''}`}
             </span>
+            {method === 'plane' && calibErr && <span className="err" role="alert">{calibErr}</span>}
             <button type="button" className="crop-toggle" onClick={recalibrate}>Recalibrate</button>
           </div>
         )}

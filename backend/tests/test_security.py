@@ -30,6 +30,14 @@ class TestListingValidation(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.real_data_file = store.DATA_FILE
         store.DATA_FILE = Path(self.tmp.name) / "data.json"
+        seller = self.client.post("/api/auth/register", json={
+            "name": "Seller", "email": "seller@example.com", "password": "password123",
+        })
+        buyer = self.client.post("/api/auth/register", json={
+            "name": "Buyer", "email": "buyer@example.com", "password": "password123",
+        })
+        self.headers = {"Authorization": f"Bearer {seller.json()['token']}"}
+        self.buyer_headers = {"Authorization": f"Bearer {buyer.json()['token']}"}
 
     def tearDown(self):
         store.DATA_FILE = self.real_data_file
@@ -41,7 +49,7 @@ class TestListingValidation(unittest.TestCase):
             "material": "Wood", "quantity": 10,
             "image_url": "/uploads/../../../etc/passwd",
             "thumb_url": "https://example.com/tracker.gif",
-        })
+        }, headers=self.headers)
         self.assertEqual(r.status_code, 200)
         self.assertIsNone(r.json()["image_url"])
         self.assertIsNone(r.json()["thumb_url"])
@@ -49,39 +57,43 @@ class TestListingValidation(unittest.TestCase):
     def test_our_own_upload_url_is_kept(self):
         r = self.client.post("/api/listings", json={
             "material": "Wood", "quantity": 10, "image_url": "/uploads/a1b2c3d4e5.jpg",
-        })
+        }, headers=self.headers)
         self.assertEqual(r.json()["image_url"], "/uploads/a1b2c3d4e5.jpg")
 
     def test_negative_quantity_is_refused(self):
-        r = self.client.post("/api/listings", json={"material": "Wood", "quantity": -5})
+        r = self.client.post("/api/listings", json={"material": "Wood", "quantity": -5}, headers=self.headers)
         self.assertEqual(r.status_code, 422)
 
     def test_unknown_condition_is_refused(self):
         r = self.client.post("/api/listings",
                              json={"material": "Wood", "quantity": 5,
-                                   "condition": "Mint"})
+                                   "condition": "Mint"},
+                             headers=self.headers)
         self.assertEqual(r.status_code, 422)
 
     def test_out_of_range_coordinates_are_refused(self):
         r = self.client.post("/api/listings",
                              json={"material": "Wood", "quantity": 5,
-                                   "lat": 500, "lng": 77.6})
+                                   "lat": 500, "lng": 77.6},
+                             headers=self.headers)
         self.assertEqual(r.status_code, 422)
 
     def test_box_outside_the_frame_becomes_no_box(self):
         r = self.client.post("/api/listings",
                              json={"material": "Wood", "quantity": 5,
-                                   "bbox": [0.5, 0.5, 0.2, 0.9]})
+                                   "bbox": [0.5, 0.5, 0.2, 0.9]},
+                             headers=self.headers)
         self.assertEqual(r.status_code, 200)
         self.assertIsNone(r.json()["bbox"])
 
     def test_unknown_request_status_is_refused(self):
         listing = self.client.post("/api/listings",
-                                   json={"material": "Wood", "quantity": 5}).json()
+                                   json={"material": "Wood", "quantity": 5},
+                                   headers=self.headers).json()
         req = self.client.post("/api/requests", json={
             "listing_id": listing["id"], "buyer_name": "A",
-        }).json()
-        r = self.client.patch(f"/api/requests/{req['id']}", json={"status": "deleted"})
+        }, headers=self.buyer_headers).json()
+        r = self.client.patch(f"/api/requests/{req['id']}", json={"status": "deleted"}, headers=self.headers)
         self.assertEqual(r.status_code, 422)
 
 

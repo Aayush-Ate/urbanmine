@@ -15,3 +15,7 @@ transformers>=4.40
 clip-anytorch>=2.6
 # Postgres store. Only used when DATABASE_URL is set; JSON works without it.
 psycopg[binary]>=3.2
+# HS256 JWT signing/verification for user sessions (app/auth.py).
+PyJWT>=2.8
+# Loads backend/.env automatically in local dev (main.py degrades gracefully without it).
+python-dotenv>=1.0

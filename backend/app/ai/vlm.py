@@ -24,12 +24,17 @@ from PIL import Image, ImageOps
 
 from app.core.catalog import CONDITION_PRICE, FULL_QTY, MATERIAL_META
 
-# Flash is the cheap, fast tier and is enough for naming a pile of bricks.
-DEFAULT_MODEL = "gemini-2.5-flash"
+# Gemini 4 Hydrogen is the default multimodal model for site photo analysis.
+DEFAULT_MODEL = "gemini-4-hydrogen"
 API_ROOT = "https://generativelanguage.googleapis.com/v1beta/models"
 
 # A 1024px copy carries the material detail and keeps the request small.
 MAX_SIDE = 1024
+
+# Why the last call returned None. /api/analyze puts this in a 503 so the user
+# sees "model unavailable" instead of an empty result that looks like a clean
+# site. Reset by every call.
+last_error = ""
 TIMEOUT_S = float(os.getenv("VLM_TIMEOUT_S", "30"))
 
 # A model that answers "brick" or "timber" still means one of the 16.
@@ -74,9 +79,9 @@ def _prompt():
 worth salvaging. The only materials you may name:
 {table}
 
-Answer with JSON only, no prose and no markdown:
+Answer with JSON only, no prose and no markdown. List the materials first and
+only then decide whether the frame is a site:
 {{
-  "is_construction_site": true or false,
   "materials": [
     {{
       "material": "<one name from the list above, spelled exactly>",
@@ -87,14 +92,19 @@ Answer with JSON only, no prose and no markdown:
       "note": "<at most 8 words>"
     }}
   ],
+  "is_construction_site": true or false,
   "not_construction": [{{"label": "<thing you saw>", "confidence": <0 to 1>}}]
 }}
 
 Rules:
 - bbox is normalised 0 to 1, [left, top, right, bottom], around the pile itself.
 - Quantity is an estimate for what is visible. Do not invent a truckload.
-- A bedroom, living room, person, pet, food, or a single small object is not a
-  site: return is_construction_site false and an empty materials list.
+- Judge the material, not the place. A slab on a ledge, a board on a balcony or
+  a pile in a yard is still salvageable; where it sits does not disqualify it.
+- One board, slab or panel that fills the frame is a valid entry. Name the object
+  that fills the photo and price it in its own unit.
+- Only say is_construction_site false for a bedroom, living room, person, pet or
+  food with no building material in frame.
 - List at most 6 materials. Fewer, confident entries beat a long guess.
 - Only list material you can actually see, never what a site usually contains."""
 
@@ -258,7 +268,10 @@ def vlm_detect(raw):
     None means "no key, no answer, or a bad answer": the caller then runs the
     local models, so the feature degrades instead of failing.
     """
+    global last_error
+    last_error = ""
     if not configured():
+        last_error = "No API key configured (VLM_API_KEY / GEMINI_API_KEY)."
         return None
     try:
         img = ImageOps.exif_transpose(Image.open(io.BytesIO(raw))).convert("RGB")
@@ -270,5 +283,8 @@ def vlm_detect(raw):
         answer = json.loads(_answer_text(payload) or "{}")
         return _shape(answer)
     except Exception as e:
-        print("VLM unavailable, using local models:", e)
+        # There is no local fallback any more, so this is the whole story: the
+        # caller turns it into a 503 rather than pretending the site is empty.
+        last_error = f"{type(e).__name__}: {e}"
+        print("VLM unavailable:", last_error)
         return None

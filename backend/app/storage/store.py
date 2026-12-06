@@ -52,21 +52,31 @@ def _pg_connect():
     return psycopg.connect(DATABASE_URL, autocommit=True)
 
 
+def _normalize_db(db):
+    if not isinstance(db, dict):
+        db = {}
+    db.setdefault("listings", [])
+    db.setdefault("requests", [])
+    db.setdefault("users", [])
+    return db
+
+
 def load_db():
     if DATABASE_URL:
         with _pg_connect() as conn:
             conn.execute(CREATE_TABLE)
             row = conn.execute("SELECT data FROM urbanmine_state WHERE id = 1").fetchone()
         if row:
-            return row[0] if isinstance(row[0], dict) else json.loads(row[0])
-        return {"listings": [], "requests": []}
+            raw = row[0] if isinstance(row[0], dict) else json.loads(row[0])
+            return _normalize_db(raw)
+        return _normalize_db({})
 
     if DATA_FILE.exists():
         try:
-            return json.loads(DATA_FILE.read_text())
+            return _normalize_db(json.loads(DATA_FILE.read_text()))
         except Exception:
             pass
-    return {"listings": [], "requests": []}
+    return _normalize_db({})
 
 
 def save_db(db):

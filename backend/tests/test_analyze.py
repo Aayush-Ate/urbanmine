@@ -29,8 +29,6 @@ class TestAnalyze(unittest.TestCase):
         files = {"file": ("photo.jpg", io.BytesIO(make_photo_bytes()), "image/jpeg")}
         return self.client.post("/api/analyze", data=data, files=files)
 
-    @mock.patch("app.main.YOLO_AVAILABLE", False)
-    @mock.patch("app.main.world_model", None)
     @mock.patch("app.main.detect_materials")
     def test_analyze_returns_5_values(self, mock_detect):
         """detect_materials must return 5 values: dets, model, others, is_site, verification."""
@@ -46,8 +44,6 @@ class TestAnalyze(unittest.TestCase):
         self.assertIn("is_construction_site", j)
         self.assertEqual(j["verification"]["checked"], 0)
 
-    @mock.patch("app.main.YOLO_AVAILABLE", False)
-    @mock.patch("app.main.world_model", None)
     @mock.patch("app.main.detect_materials")
     def test_analyze_debug_includes_last_debug(self, mock_detect):
         """?debug=1 should include the _last_debug dict in the response."""
@@ -61,8 +57,6 @@ class TestAnalyze(unittest.TestCase):
         self.assertIn("debug", j)
         self.assertEqual(j["debug"]["clip_frame_p"], 0.9)
 
-    @mock.patch("app.main.YOLO_AVAILABLE", False)
-    @mock.patch("app.main.world_model", None)
     @mock.patch("app.main.detect_materials")
     def test_rejected_photo_has_model_field(self, mock_detect):
         """Oversized photo rejection must still include a model field."""
@@ -74,8 +68,6 @@ class TestAnalyze(unittest.TestCase):
         self.assertIn("model", j)
         self.assertEqual(j["model"], "rejected")
 
-    @mock.patch("app.main.YOLO_AVAILABLE", False)
-    @mock.patch("app.main.world_model", None)
     @mock.patch("app.main.detect_materials")
     def test_invalid_image_has_model_field(self, mock_detect):
         """Non-image upload rejection must still include a model field."""

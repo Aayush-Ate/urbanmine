@@ -1,4 +1,20 @@
 {
   "listings": [],
-  "requests": []
+  "requests": [],
+  "users": [
+    {
+      "id": "c4826e88",
+      "name": "demo seller",
+      "email": "seller@test.com",
+      "password_hash": "pbkdf2_sha256$200000$6cbfcc89de884b9200dc3295960d5677$c9b805b961695b287d32f98ee0e096cbc0d45a40cd8bf4ab32467e48cc34a53b",
+      "created_at": "2026-12-06T10:49:27.469411+00:00"
+    },
+    {
+      "id": "9e0724d7",
+      "name": "Test Builder",
+      "email": "test2@urbanmine.dev",
+      "password_hash": "pbkdf2_sha256$200000$362ba8c01711490aecc74b7d7dbfbc6c$c825945a61dc58d34781eee9716cbafacc204acd91f4a1d56d1af2b988df5a84",
+      "created_at": "2026-12-06T12:53:53.738378+00:00"
+    }
+  ]
 }

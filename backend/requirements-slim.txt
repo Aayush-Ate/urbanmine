@@ -1,0 +1,18 @@
+# Production image only: the hosted model does the seeing, so the local stack
+# (torch, ultralytics, transformers, CLIP) is not installed at all. That is what
+# keeps the container at ~84 MB instead of 2.4 GB -- Vercel's Hobby plan caps
+# Functions/Images storage at 10 GB, and four 2.4 GB images filled it.
+#
+# The code in app/ai/vision.py still contains the YOLO passes; every one of them
+# imports ultralytics inside a try/except, so with these requirements they simply
+# report "not available" and the Gemini path serves every photo.
+fastapi>=0.110
+uvicorn[standard]>=0.29
+python-multipart>=0.0.9
+pydantic>=2.0
+pillow>=10.0
+# detect_math imports numpy at module level, so it stays.
+numpy>=1.24
+psycopg[binary]>=3.2
+PyJWT>=2.8
+python-dotenv>=1.0

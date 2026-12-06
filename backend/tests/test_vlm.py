@@ -95,11 +95,43 @@ class TestFailSoft(unittest.TestCase):
             self.assertFalse(vlm.configured())
 
     def test_a_broken_reply_returns_none(self):
-        # a 500, a timeout, or prose instead of JSON: the caller must fall back
-        # to the local models rather than report an empty site
+        # a 500, a timeout, or prose instead of JSON: vision turns the None into
+        # a 503, because returning "no materials" would read as a clean site
         with mock.patch.dict(os.environ, {"VLM_API_KEY": "k"}):
             with mock.patch.object(vlm, "_ask", side_effect=OSError("network down")):
                 self.assertIsNone(vlm.vlm_detect(b"\xff\xd8"))
+
+    def test_default_model_is_gemini_4_hydrogen(self):
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("VLM_MODEL", None)
+            self.assertEqual(vlm.model_id(), "gemini-4-hydrogen")
+
+    def test_a_failed_call_is_reported_not_swallowed(self):
+        from app.ai import vision
+
+        with mock.patch.dict(os.environ, {"GEMINI_API_KEY": "k"}):
+            with mock.patch.object(vlm, "vlm_detect", return_value=None):
+                vlm.last_error = "HTTP Error 503: Service Unavailable"
+                with self.assertRaises(vision.AnalysisUnavailable) as err:
+                    vision.detect_materials(b"\xff\xd8\xff")
+        self.assertIn("503", str(err.exception))
+
+    def test_no_key_means_unavailable_not_an_empty_site(self):
+        from app.ai import vision
+
+        with mock.patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(vision.provider_name(), "none")
+            with self.assertRaises(vision.AnalysisUnavailable):
+                vision.detect_materials(b"\xff\xd8\xff")
+
+    def test_the_local_passes_are_gone(self):
+        # torch / ultralytics / transformers must not be reachable from vision:
+        # the hosted model is the only engine, and the slim image has no weights.
+        from app.ai import vision
+
+        for missing in ("yolo_infer", "world_infer", "clip_check", "merge_hits",
+                        "visual_estimate", "_load_yolo", "_load_world"):
+            self.assertFalse(hasattr(vision, missing), missing)
 
 
 if __name__ == "__main__":

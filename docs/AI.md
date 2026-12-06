@@ -37,8 +37,9 @@ signature. It is used when a key exists:
 ```bash
 # backend/.env (gitignored) — either name works
 VLM_API_KEY="…"            # or GEMINI_API_KEY
-VLM_MODEL="gemini-2.5-flash"
+VLM_MODEL="gemini-4-hydrogen"
 # VLM_TIMEOUT_S=30
+# AI_PROVIDER=vlm          # force hosted VLM only (never imports torch/ultralytics/transformers)
 # AI_PROVIDER=local        # force the old local stack, e.g. an offline demo
 ```
 

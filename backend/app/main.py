@@ -5,17 +5,31 @@ import io
 import os
 import uuid
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Optional
 
-from fastapi import FastAPI, File, Form, HTTPException, Request, Response, UploadFile
-from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+try:
+    from dotenv import load_dotenv
+    # Load backend/.env automatically for local uvicorn runs without shell sourcing.
+    load_dotenv(Path(__file__).resolve().parents[1] / ".env")
+except ImportError:
+    pass
 
-from app.ai.vision import _last_debug, YOLO_AVAILABLE, detect_materials, provider_name, world_model
+from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, Response, UploadFile
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, JSONResponse
+
+from app.ai.vision import AnalysisUnavailable, _last_debug, detect_materials, provider_name
+from app.auth import (
+    create_access_token, get_current_user, hash_password, public_user, verify_password,
+)
 from app.core.catalog import MATERIAL_META
 from app.core.ratelimit import SlidingWindow, client_ip
 from app.core.scoring import haversine_km, match_score
-from app.schemas import BuyerRequest, ListingConfirm, ListingPatch, MatchRequest, RequestPatch
+from app.schemas import (
+    BuyerRequest, ListingConfirm, ListingPatch, LoginRequest, MatchRequest,
+    RegisterRequest, RequestPatch,
+)
 from app.storage.images import THUMB_MAX, photo_jpeg
 from app.storage.store import DATABASE_URL, UPLOAD_DIR, delete_image, load_db, load_image, save_db, save_image
 
@@ -42,7 +56,7 @@ app.add_middleware(
     allow_origins=ALLOWED_ORIGINS,
     allow_credentials=False,
     allow_methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
-    allow_headers=["Content-Type"],
+    allow_headers=["Content-Type", "Authorization"],
     max_age=600,
 )
 
@@ -72,18 +86,47 @@ def root():
     return {"name": "UrbanMine API", "docs": "/docs", "health": "/api/health"}
 
 
+@app.post("/api/auth/register")
+def register(payload: RegisterRequest):
+    db = load_db()
+    if any(u.get("email", "").lower() == payload.email for u in db["users"]):
+        raise HTTPException(status_code=409, detail="An account with this email already exists")
+
+    user = {
+        "id": str(uuid.uuid4())[:8],
+        "name": payload.name,
+        "email": payload.email,
+        "password_hash": hash_password(payload.password),
+        "created_at": datetime.now(timezone.utc).isoformat(),
+    }
+    db["users"].append(user)
+    save_db(db)
+    return {"token": create_access_token(user), "user": public_user(user)}
+
+
+@app.post("/api/auth/login")
+def login(payload: LoginRequest):
+    db = load_db()
+    user = next((u for u in db["users"] if u.get("email", "").lower() == payload.email), None)
+    if not user or not verify_password(payload.password, user.get("password_hash", "")):
+        raise HTTPException(status_code=401, detail="Invalid email or password")
+    return {"token": create_access_token(user), "user": public_user(user)}
+
+
+@app.get("/api/auth/me")
+def auth_me(user: dict = Depends(get_current_user)):
+    return {"user": public_user(user)}
+
+
 @app.get("/api/health")
 def health():
     # this tells us if the server is alive and how many listings exist
-    # yolo and world flags show if the AI models are loaded
     # store says where the data lives: postgres or json
     db = load_db()
     return {
         "status": "ok",
-        "yolo": YOLO_AVAILABLE,
-        "world": bool(world_model),
         "store": "postgres" if DATABASE_URL else "json",
-        # which AI path the next analyze takes: a hosted model or the local stack
+        # the hosted model that will read the next photo, or "none"
         "ai": provider_name(),
         "listings": len(db["listings"]),
         "requests": len(db["requests"]),
@@ -162,14 +205,27 @@ async def analyze(request: Request,
     except Exception:
         thumb_url = None
 
-    # this runs all the AI passes and returns what it found
-    # detect_materials shrinks the photo once inside, then reuses that copy
-    # dets is the list of materials found
-    # model is which AI engines actually ran
-    # others is things that are not construction (bedsheet, person, clothes)
-    # is_site tells us if the photo looks like a construction site
-    # verification is the "checked / rejected / kept" counter for the UI
-    dets, model, others, is_site, verification = detect_materials(raw)
+    # dets is the list of materials found; model is the engine that read the
+    # photo; others is what is not construction; is_site says whether the frame
+    # is a site; verification is the checked / rejected / kept counter for the
+    # UI. If no engine can read it, say so: an empty list would look like a
+    # clean site rather than a failed request.
+    try:
+        dets, model, others, is_site, verification = detect_materials(raw)
+    except AnalysisUnavailable as e:
+        return JSONResponse(
+            status_code=503,
+            content={
+                "image_url": f"/uploads/{fid}",
+                "thumb_url": thumb_url,
+                "detections": [],
+                "model": "unavailable",
+                "non_construction": [],
+                "is_construction_site": True,
+                "verification": {"checked": 0, "rejected": 0, "kept": 0},
+                "error": str(e),
+            },
+        )
 
     resp = {
         "image_url": f"/uploads/{fid}",
@@ -188,7 +244,7 @@ async def analyze(request: Request,
 
 
 @app.post("/api/listings")
-def create_listing(payload: ListingConfirm):
+def create_listing(payload: ListingConfirm, user: dict = Depends(get_current_user)):
     # when user clicks confirm on a detection, it becomes a listing here
     db = load_db()
 
@@ -199,6 +255,7 @@ def create_listing(payload: ListingConfirm):
     # this is the listing dictionary that gets saved
     listing = {
         "id": str(uuid.uuid4())[:8],
+        "owner_id": user["id"],
         "material": payload.material,
         "quantity": payload.quantity,
         "unit": payload.unit or meta["unit"],
@@ -207,7 +264,7 @@ def create_listing(payload: ListingConfirm):
         "lat": payload.lat,
         "lng": payload.lng,
         "address": payload.address,
-        "contractor": payload.contractor,
+        "contractor": payload.contractor.strip() or user["name"],
         "title": payload.title or f"{payload.material} — {payload.quantity}",
         "description": payload.description,
         "confidence": payload.confidence,
@@ -283,11 +340,13 @@ def get_listing(lid: str):
 
 
 @app.patch("/api/listings/{lid}")
-def patch_listing(lid: str, p: ListingPatch):
+def patch_listing(lid: str, p: ListingPatch, user: dict = Depends(get_current_user)):
     # edit a listing: change quantity, condition, price or status
     db = load_db()
     for l in db["listings"]:
         if l["id"] == lid:
+            if l.get("owner_id") != user["id"]:
+                raise HTTPException(status_code=403, detail="Only the listing owner can edit it")
             # p.model_dump(exclude_none=True) gives only the fields user sent
             for k, v in p.model_dump(exclude_none=True).items():
                 l[k] = v
@@ -297,12 +356,14 @@ def patch_listing(lid: str, p: ListingPatch):
 
 
 @app.delete("/api/listings/{lid}")
-def delete_listing(lid: str):
+def delete_listing(lid: str, user: dict = Depends(get_current_user)):
     # removing a listing also removes its photos, so dead bytes do not pile up
     db = load_db()
     listing = next((l for l in db["listings"] if l["id"] == lid), None)
     if not listing:
         raise HTTPException(status_code=404, detail="listing not found")
+    if listing.get("owner_id") != user["id"]:
+        raise HTTPException(status_code=403, detail="Only the listing owner can delete it")
 
     db["listings"] = [l for l in db["listings"] if l["id"] != lid]
 
@@ -344,19 +405,22 @@ def match(m: MatchRequest):
 
 
 @app.post("/api/requests")
-def create_request(r: BuyerRequest):
+def create_request(r: BuyerRequest, user: dict = Depends(get_current_user)):
     # buyer clicks request material, this creates a pending request
     db = load_db()
     listing = next((l for l in db["listings"] if l["id"] == r.listing_id), None)
     if not listing:
         raise HTTPException(status_code=404, detail="listing not found")
+    if listing.get("owner_id") == user["id"]:
+        raise HTTPException(status_code=400, detail="You cannot request your own listing")
 
     req = {
         "id": str(uuid.uuid4())[:8],
         "listing_id": r.listing_id,
         "listing_title": listing["title"],
         "contractor": listing.get("contractor"),
-        "buyer_name": r.buyer_name,
+        "buyer_id": user["id"],
+        "buyer_name": (r.buyer_name or "").strip() or user["name"],
         "buyer_type": r.buyer_type,
         "quantity": r.quantity or listing["quantity"],
         "message": r.message,
@@ -369,20 +433,52 @@ def create_request(r: BuyerRequest):
 
 
 @app.get("/api/requests")
-def list_requests():
-    # return all buyer requests
-    return load_db()["requests"]
+def list_requests(user: dict = Depends(get_current_user)):
+    # return requests relevant to the logged-in user (incoming for owned listings, outgoing sent by user)
+    db = load_db()
+    owned_ids = {l["id"] for l in db["listings"] if l.get("owner_id") == user["id"]}
+    out = []
+    for r in db["requests"]:
+        if r.get("listing_id") in owned_ids:
+            out.append({**r, "direction": "incoming"})
+        elif r.get("buyer_id") == user["id"]:
+            out.append({**r, "direction": "outgoing"})
+    return out
+
+
+def _apply_request_acceptance(db, req):
+    """Update listing inventory when a buyer request is accepted."""
+    listing = next((l for l in db["listings"] if l["id"] == req.get("listing_id")), None)
+    if not listing:
+        return
+    req_qty = req.get("quantity")
+    avail_qty = listing.get("quantity", 0)
+    if req_qty is not None and 0 < req_qty < avail_qty:
+        remaining = round(avail_qty - req_qty, 4)
+        if isinstance(avail_qty, int) and isinstance(req_qty, int):
+            remaining = int(remaining)
+        listing["quantity"] = remaining
+        if remaining <= 0:
+            listing["status"] = "sold"
+    else:
+        listing["status"] = "sold"
 
 
 @app.patch("/api/requests/{rid}")
-def patch_request(rid: str, p: RequestPatch):
-    # contractor accepts or declines a request
+def patch_request(rid: str, p: RequestPatch, user: dict = Depends(get_current_user)):
+    # contractor accepts or declines a request for a listing they own
     db = load_db()
     for r in db["requests"]:
         if r["id"] == rid:
+            listing = next((l for l in db["listings"] if l["id"] == r.get("listing_id")), None)
+            if not listing or listing.get("owner_id") != user["id"]:
+                raise HTTPException(status_code=403, detail="Only the listing owner can respond to this request")
+            prev_status = r.get("status")
             r["status"] = p.status
+            if prev_status != "accepted" and p.status == "accepted":
+                _apply_request_acceptance(db, r)
             save_db(db)
-            return r
+            return {**r, "direction": "incoming"}
     raise HTTPException(status_code=404, detail="request not found")
 
 

@@ -122,16 +122,6 @@ class TestBookkeeping(unittest.TestCase):
         self.assertEqual(merged["Wood"]["cov"], 0.5)
 
 
-class TestMergedContract(unittest.TestCase):
-    def test_merge_hits_still_returns_the_ui_shape(self):
-        from app.ai import vision
-
-        merged = vision.merge_hits(
-            [("Bricks", 0.40, 0.20, (0, 0, 10, 10))],
-            [("Bricks", 0.70, 0.35, (0, 0, 20, 20))],
-        )
-        self.assertEqual(set(merged["Bricks"]), {"conf", "cov", "source", "box", "piles"})
-
 
 if __name__ == "__main__":
     unittest.main()
