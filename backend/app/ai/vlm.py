@@ -24,8 +24,11 @@ from PIL import Image, ImageOps
 
 from app.core.catalog import CONDITION_PRICE, FULL_QTY, MATERIAL_META
 
-# Gemini 4 Hydrogen is the default multimodal model for site photo analysis.
-DEFAULT_MODEL = "gemini-4-hydrogen"
+# Default to the model that actually answers from this region. Gemini 4
+# Hydrogen (gemini-4-hydrogen) returns 503 here, and gemini-3.8-flash needs more
+# than the request timeout even at low thinking, so VLM_MODEL can opt into them
+# but the out-of-the-box default stays on the fast Flash-Lite.
+DEFAULT_MODEL = "gemini-3.5-flash-lite"
 API_ROOT = "https://generativelanguage.googleapis.com/v1beta/models"
 
 # A 1024px copy carries the material detail and keeps the request small.
@@ -36,6 +39,10 @@ MAX_SIDE = 1024
 # site. Reset by every call.
 last_error = ""
 TIMEOUT_S = float(os.getenv("VLM_TIMEOUT_S", "30"))
+# Gemini 3.8 Flash thinks at "medium" by default, which blew past the request
+# timeout on a single-photo classification. Low is enough to name materials and
+# is quick; a model that rejects the field falls back on the retry below.
+THINKING = (os.getenv("VLM_THINKING", "low") or "").strip().lower()
 
 # A model that answers "brick" or "timber" still means one of the 16.
 ALIASES = {
@@ -125,6 +132,8 @@ def _ask(image_b64):
             "maxOutputTokens": 1024,
         },
     }
+    if THINKING and THINKING != "default":
+        body["generationConfig"]["thinkingConfig"] = {"thinkingLevel": THINKING}
     req = urllib.request.Request(
         f"{API_ROOT}/{model_id()}:generateContent",
         data=json.dumps(body).encode(),

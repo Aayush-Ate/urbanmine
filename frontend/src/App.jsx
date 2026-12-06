@@ -9,6 +9,9 @@ import LocationPicker from './components/LocationPicker.jsx'
 import MeasureModal from './components/MeasureModal.jsx'
 import AuthModal from './components/AuthModal.jsx'
 import ScanIllustration from './components/ScanIllustration.jsx'
+import uploadArt from './assets/illustrations/upload.svg'
+import searchArt from './assets/illustrations/search.svg'
+import offlineArt from './assets/illustrations/offline.svg'
 import { describeDims, fromMm, measuredQuantity, toMm } from './lib/measureMath.js'
 import { createViewer, flyTo, setPins } from './lib/cesium.js'
 
@@ -949,7 +952,12 @@ function UploadPanel({ auth, onRequireAuth, onUnauthorized, onGoMarket }) {
             <label>Contractor<input value={form.contractor} placeholder="Your company" onChange={e => setForm({ ...form, contractor: e.target.value })} /></label>
           </div>
           <button className="cta" onClick={reanalyse} disabled={loading || !file}>{loading ? 'AI thinking…' : 'Re-analyse photo'}<span className="cta-ic">↗</span></button>
-          {error && <div className="err" role="alert">{error}</div>}
+          {error && (
+            <div className="err empty-ill-wrap" role="alert">
+              <img className="empty-ill" src={offlineArt} alt="" aria-hidden="true" />
+              {error}
+            </div>
+          )}
           {model && <div className="mono small">model: {model}</div>}
           {verification && (
             <div className="mono small">
@@ -971,7 +979,12 @@ function UploadPanel({ auth, onRequireAuth, onUnauthorized, onGoMarket }) {
         <div className="card-in">
           <h2>3 · Verify & publish {dets.length ? `· ${dets.length}` : ''}</h2>
           {loading && <div className="skel"><i /><i /><i /></div>}
-          {!loading && dets.length === 0 && <div className="empty">Drop a photo on the left. Analysis starts automatically.<br />Site photos yield materials; anything else gets flagged as non-construction.</div>}
+          {!loading && dets.length === 0 && !error && (
+            <div className="empty empty-ill-wrap">
+              <img className="empty-ill" src={uploadArt} alt="" aria-hidden="true" />
+              Drop a photo on the left. Analysis starts automatically.<br />Site photos yield materials; anything else gets flagged as non-construction.
+            </div>
+          )}
           {!loading && phase === 'done' && !isSite && (
             <div className="err" role="alert">Doesn't look like a construction site. No reusable materials found.</div>
           )}
@@ -1302,7 +1315,8 @@ function MarketPanel({ auth, onRequireAuth, onUnauthorized, onGoUpload }) {
           ))}
           {items.length === 0 && loadingList && <div className="skel"><i /><i /><i /></div>}
           {items.length === 0 && !loadingList && (
-            <div className="empty">
+            <div className="empty empty-ill-wrap">
+              <img className="empty-ill" src={searchArt} alt="" aria-hidden="true" />
               No listings match these filters.
               <div className="empty-act"><button type="button" className="cta sm" onClick={onGoUpload}>Publish from Upload</button></div>
             </div>

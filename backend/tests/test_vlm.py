@@ -101,9 +101,15 @@ class TestFailSoft(unittest.TestCase):
             with mock.patch.object(vlm, "_ask", side_effect=OSError("network down")):
                 self.assertIsNone(vlm.vlm_detect(b"\xff\xd8"))
 
-    def test_default_model_is_gemini_4_hydrogen(self):
+    def test_default_model_is_the_one_that_answers(self):
+        # gemini-4-hydrogen 503s from Vercel's region and gemini-3.8-flash misses
+        # the timeout, so the default is the model that actually replies.
         with mock.patch.dict(os.environ, {}, clear=False):
             os.environ.pop("VLM_MODEL", None)
+            self.assertEqual(vlm.model_id(), "gemini-3.5-flash-lite")
+
+    def test_vlm_model_env_overrides_the_default(self):
+        with mock.patch.dict(os.environ, {"VLM_MODEL": "gemini-4-hydrogen"}):
             self.assertEqual(vlm.model_id(), "gemini-4-hydrogen")
 
     def test_a_failed_call_is_reported_not_swallowed(self):

@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react'
+import signinArt from '../assets/illustrations/signin.svg'
 
 export default function AuthModal({ apiBase, reason, onSuccess, onClose }) {
   const [mode, setMode] = useState('login')
@@ -48,6 +49,7 @@ export default function AuthModal({ apiBase, reason, onSuccess, onClose }) {
     <div className="crop-modal" role="dialog" aria-modal="true" aria-label="Account sign in" onClick={onClose}>
       <div className="auth-modal card bezel" onClick={e => e.stopPropagation()}>
         <div className="card-in">
+          <img className="auth-ill" src={signinArt} alt="" aria-hidden="true" />
           <div className="auth-head">
             <h2>{mode === 'login' ? 'Sign In' : 'Create Account'}</h2>
             <div className="unit-toggle" role="tablist" aria-label="Authentication mode">
