@@ -107,14 +107,17 @@ listing still references — two listings can share one photo.
 1. Downscale to 1280px for the models. The original is stored untouched.
 2. YOLO-World-m on the descriptive prompt list at confidence 0.12, and YOLOv8n on
    COCO, in parallel.
-3. A numpy colour and texture pass for bulk coverage, fabric detection and
-   contrast-based condition. Suppressed on fabric or household frames.
+3. A numpy colour and texture pass for fabric detection and contrast-based
+   condition. It is a witness, never a source: it can confirm a model's hit
+   (a `+ visual` tag and a small confidence bump) but never adds coverage, and it
+   is what lets a YOLOv8n-only hit (a chair as wood) survive. Suppressed on
+   fabric or household frames.
 4. CLIP verifies every World box and the full frame at a gate of 0.60. Strong COCO
    boxes at 0.50 or above are trusted without a second opinion. It fails open.
 5. Confidences normalise to shares that add to 100%, sorted high to low.
 
-The site verdict is kept YOLO evidence, or a passing frame with at least 20%
-visual coverage. A Concrete fallback fires only on construction-looking frames
+The site verdict is kept only if something survived the filters: a model hit
+that passed CLIP and the household rule. A Concrete fallback fires only on construction-looking frames
 where nothing was found, and is labelled a guess.
 
 Models are loaded lazily. Importing the module is fast; the first photo is slow.

@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
-import { REFERENCES, fmtFeet, fmtMetres } from '../lib/measureMath.js'
+import { REFERENCES, fmtFeet, fmtMetres, perpendicularPx } from '../lib/measureMath.js'
 
 // MeasureModal is a photo ruler: a known object sets the scale, then two taps
 // give a length. It is the closest a web page gets to the iPhone Measure app --
@@ -57,6 +57,17 @@ export default function MeasureModal({ src, material, mode, calib, onCalib, init
     return Math.hypot(dx, dy)
   }
   const mmOf = (line) => (line && mmPerPx > 0 ? Math.round(measureOf(line.a, line.b) * mmPerPx) : 0)
+  // Width is measured across the length, not along the drag, so a slanted line
+  // does not overstate the pile. Same pixel space as measureOf, on natural size.
+  const widthMmOf = (lenLine, widLine) => {
+    const img = imgRef.current
+    if (!img || img.naturalWidth === 0 || !widLine || mmPerPx <= 0) return 0
+    const sx = img.naturalWidth
+    const sy = img.naturalHeight
+    const scaled = (l) => ({ a: { x: l.a.x * sx, y: l.a.y * sy }, b: { x: l.b.x * sx, y: l.b.y * sy } })
+    const px = lenLine ? perpendicularPx(scaled(lenLine), scaled(widLine)) : measureOf(widLine.a, widLine.b)
+    return Math.round(px * mmPerPx)
+  }
 
   const pointAt = (e) => {
     const img = imgRef.current
@@ -91,11 +102,12 @@ export default function MeasureModal({ src, material, mode, calib, onCalib, init
       const next = { ...lengthLine, [id === 'length-a' ? 'a' : 'b']: p }
       setLengthLine(next)
       setLength(mmOf(next))
+      if (widthLine) setWidth(widthMmOf(next, widthLine))
       return
     }
     const next = { ...widthLine, [id === 'width-a' ? 'a' : 'b']: p }
     setWidthLine(next)
-    setWidth(mmOf(next))
+    setWidth(widthMmOf(lengthLine, next))
   }
 
   // Second tap: the scale is set, or the line is committed.
@@ -122,7 +134,7 @@ export default function MeasureModal({ src, material, mode, calib, onCalib, init
       return
     }
     if (step === 'width') {
-      setWidth(mm)
+      setWidth(widthMmOf(lengthLine, { a, b: p }))
       setWidthLine({ a, b: p })
       setStep('done')
     }
@@ -165,10 +177,14 @@ export default function MeasureModal({ src, material, mode, calib, onCalib, init
   }
 
   const recalibrate = () => {
+    // a new scale makes every measured line wrong, so they go too. Keeping them
+    // would let "Use size" apply a length taken at the old scale.
     setRef(null)
     onCalib(null)
     setStep('calibrate')
     setPending([])
+    setLength(null); setLengthLine(null)
+    setWidth(null); setWidthLine(null)
   }
 
   const ready = length > 0 && (mode === 'length' || width > 0)

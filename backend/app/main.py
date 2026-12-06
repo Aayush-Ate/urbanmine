@@ -203,7 +203,7 @@ def create_listing(payload: ListingConfirm):
         "quantity": payload.quantity,
         "unit": payload.unit or meta["unit"],
         "condition": payload.condition,
-        "price_per_unit": payload.price_per_unit or meta.get("price", 100),
+        "price_per_unit": payload.price_per_unit if payload.price_per_unit is not None else meta.get("price", 100),
         "lat": payload.lat,
         "lng": payload.lng,
         "address": payload.address,

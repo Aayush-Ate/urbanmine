@@ -20,7 +20,7 @@ import json
 import os
 import urllib.request
 
-from PIL import Image
+from PIL import Image, ImageOps
 
 from app.core.catalog import CONDITION_PRICE, FULL_QTY, MATERIAL_META
 
@@ -203,6 +203,10 @@ def _shape(answer):
             "suggested_price_per_unit": round(
                 MATERIAL_META[name]["price"] * CONDITION_PRICE[condition]
             ),
+            "price_by_condition": {
+                c: round(MATERIAL_META[name]["price"] * mult)
+                for c, mult in CONDITION_PRICE.items()
+            },
             "bbox": _bbox(item.get("bbox")),
             "source": f"vlm ({note[:40]})" if note else "vlm",
         }
@@ -257,7 +261,7 @@ def vlm_detect(raw):
     if not configured():
         return None
     try:
-        img = Image.open(io.BytesIO(raw)).convert("RGB")
+        img = ImageOps.exif_transpose(Image.open(io.BytesIO(raw))).convert("RGB")
         if max(img.size) > MAX_SIDE:
             img.thumbnail((MAX_SIDE, MAX_SIDE), Image.LANCZOS)
         buf = io.BytesIO()
