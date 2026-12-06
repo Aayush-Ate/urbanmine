@@ -12,6 +12,8 @@ import ScanIllustration from './components/ScanIllustration.jsx'
 import uploadArt from './assets/illustrations/upload.svg'
 import searchArt from './assets/illustrations/search.svg'
 import offlineArt from './assets/illustrations/offline.svg'
+import requestsArt from './assets/illustrations/requests.svg'
+import matchesArt from './assets/illustrations/matches.svg'
 import { describeDims, fromMm, measuredQuantity, toMm } from './lib/measureMath.js'
 import { createViewer, flyTo, setPins } from './lib/cesium.js'
 
@@ -1409,7 +1411,7 @@ function MatchPanel() {
             <span className="tag">{r.material}</span>
           </div>
         ))}
-        {res.length === 0 && <div className="empty">No matches in range.</div>}
+        {res.length === 0 && <div className="empty empty-ill-wrap"><img className="empty-ill" src={matchesArt} alt="" aria-hidden="true" />No matches in range.</div>}
       </div>
     </div></div>
   )
@@ -1507,7 +1509,8 @@ function RequestsPanel({ auth, onRequireAuth, onUnauthorized }) {
       {error && <div className="err" role="alert">{error}</div>}
       {loading && <div className="skel"><i /><i /></div>}
       {!loading && shown.length === 0 && (
-        <div className="empty">
+        <div className="empty empty-ill-wrap">
+          <img className="empty-ill" src={requestsArt} alt="" aria-hidden="true" />
           {view === 'incoming'
             ? 'No incoming requests yet for your listings.'
             : 'You have not sent any material requests yet.'}

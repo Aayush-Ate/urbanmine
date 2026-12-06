@@ -6,6 +6,7 @@ export default function AuthModal({ apiBase, reason, onSuccess, onClose }) {
   const [form, setForm] = useState({ name: '', email: '', password: '' })
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
+  const [showPw, setShowPw] = useState(false)
 
   useEffect(() => {
     const onKey = (e) => { if (e.key === 'Escape') onClose() }
@@ -88,13 +89,19 @@ export default function AuthModal({ apiBase, reason, onSuccess, onClose }) {
               />
             </label>
             <label>Password
-              <input
-                required type="password" minLength={mode === 'register' ? 6 : 1}
-                autoComplete={mode === 'login' ? 'current-password' : 'new-password'}
-                placeholder={mode === 'register' ? 'At least 6 characters' : 'Your password'}
-                value={form.password}
-                onChange={e => setForm({ ...form, password: e.target.value })}
-              />
+              <span className="pw-wrap">
+                <input
+                  required type={showPw ? 'text' : 'password'} minLength={mode === 'register' ? 6 : 1}
+                  autoComplete={mode === 'login' ? 'current-password' : 'new-password'}
+                  placeholder={mode === 'register' ? 'At least 6 characters' : 'Your password'}
+                  value={form.password}
+                  onChange={e => setForm({ ...form, password: e.target.value })}
+                />
+                <button type="button" className="pw-toggle" onClick={() => setShowPw(v => !v)}
+                  aria-label={showPw ? 'Hide password' : 'Show password'} aria-pressed={showPw}>
+                  {showPw ? 'Hide' : 'Show'}
+                </button>
+              </span>
             </label>
 
             {error && <div className="err" role="alert">{error}</div>}

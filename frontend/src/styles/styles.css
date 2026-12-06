@@ -367,6 +367,9 @@ input, select {
 .auth-form { display: grid; gap: 12px; }
 .auth-actions { display: flex; gap: 8px; align-items: center; margin-top: 4px; }
 .auth-actions .cta { margin-top: 0; }
+.pw-wrap { position: relative; display: block; }
+.pw-wrap input { width: 100%; padding-right: 58px; box-sizing: border-box; }
+.pw-toggle { position: absolute; right: 6px; top: 50%; transform: translateY(-50%); border: 0; background: none; font-size: 12px; font-weight: 700; cursor: pointer; color: var(--forest2); padding: 4px 6px; }
 /* unDraw art, recoloured to the app amber: sign-in, upload, no-match, offline */
 .auth-ill { display: block; width: min(210px, 62%); height: auto; margin: 0 auto 8px; }
 .empty-ill-wrap { display: grid; gap: 10px; justify-items: center; }
