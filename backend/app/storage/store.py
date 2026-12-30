@@ -11,7 +11,9 @@ launch, split listings and requests into proper tables and update rows by id.
 """
 import json
 import os
+import re
 import threading
+import time
 import uuid
 from pathlib import Path
 
@@ -151,3 +153,48 @@ def load_image(fid):
     if not row:
         return None, None
     return bytes(row[0]), row[1]
+
+
+# The only names the server generates for uploads (photo and thumbnail).
+_GENERATED_JPG = re.compile(r"[A-Za-z0-9]{1,40}\.jpg")
+
+
+def prune_images(keep_ids, max_age_s, now=None):
+    """Delete generated images no listing references and older than max_age_s.
+
+    Covers the disk copies (the JSON store and the warm cache) and the Postgres
+    rows. Files whose names the server did not generate are left alone, and a
+    negative age disables the sweep. Returns the number removed.
+    """
+    max_age_s = float(max_age_s)
+    if max_age_s < 0:
+        return 0
+    cutoff = (time.time() if now is None else float(now)) - max_age_s
+    keep = set(keep_ids or ())
+    removed = 0
+    if UPLOAD_DIR.exists():
+        for path in UPLOAD_DIR.iterdir():
+            if not _GENERATED_JPG.fullmatch(path.name) or path.name in keep:
+                continue
+            try:
+                if path.is_file() and path.stat().st_mtime < cutoff:
+                    path.unlink()
+                    removed += 1
+            except OSError:
+                continue
+    if DATABASE_URL:
+        with _pg_connect() as conn:
+            conn.execute(CREATE_IMAGES)
+            if keep:
+                cur = conn.execute(
+                    "DELETE FROM urbanmine_images WHERE created_at < to_timestamp(%s) "
+                    "AND NOT (id = ANY(%s::text[]))",
+                    (cutoff, sorted(keep)),
+                )
+            else:
+                cur = conn.execute(
+                    "DELETE FROM urbanmine_images WHERE created_at < to_timestamp(%s)",
+                    (cutoff,),
+                )
+            removed += cur.rowcount or 0
+    return removed

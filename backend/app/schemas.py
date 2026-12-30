@@ -8,6 +8,7 @@ here, so a route can trust what it receives. The URL rule matters most: the app
 used to accept any string in image_url, and DELETE took the last path segment of
 that string and passed it to a file unlink.
 """
+import math
 import re
 from typing import Literal, Optional
 
@@ -25,6 +26,10 @@ UPLOAD_URL = re.compile(r"^/uploads/[A-Za-z0-9]{1,40}\.jpg$")
 
 MAX_QUANTITY = 10_000_000
 MAX_PRICE = 10_000_000
+# Measurements from the photo ruler: millimetres, kilograms or piece counts.
+# 10 km / 10,000 tonnes is far past any real lot; above it is a typo.
+MAX_DIM_VALUE = 10_000_000
+DIM_KEYS = ("length_mm", "width_mm", "height_mm", "kg", "pieces")
 
 _KNOWN_MATERIALS = {name.lower(): name for name in MATERIAL_META}
 
@@ -93,11 +98,31 @@ class ListingConfirm(BaseModel):
             x1, y1, x2, y2 = (float(x) for x in v)
         except (TypeError, ValueError):
             return None
-        if not all(0.0 <= x <= 1.0 for x in (x1, y1, x2, y2)):
+        if not all(math.isfinite(x) and 0.0 <= x <= 1.0 for x in (x1, y1, x2, y2)):
             return None
         if x2 <= x1 or y2 <= y1:
             return None
         return [round(x1, 4), round(y1, 4), round(x2, 4), round(y2, 4)]
+
+    @field_validator("dimensions")
+    @classmethod
+    def dimensions_are_measurements(cls, v):
+        # The listing card draws these numbers as feet/kg/pieces; a junk key or
+        # NaN would turn into "NaN ft" on a real listing. Keep known fields only.
+        if not isinstance(v, dict):
+            return None
+        clean = {}
+        for key in DIM_KEYS:
+            if key not in v:
+                continue
+            try:
+                num = float(v[key])
+            except (TypeError, ValueError):
+                continue
+            if not math.isfinite(num) or num <= 0 or num > MAX_DIM_VALUE:
+                continue
+            clean[key] = int(num) if key == "pieces" and num.is_integer() else num
+        return clean or None
 
 
 class ListingPatch(BaseModel):

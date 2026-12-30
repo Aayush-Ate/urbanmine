@@ -120,6 +120,16 @@ class TestListingValidation(unittest.TestCase):
         self.assertTrue(r.json()["title"].startswith("Wood"))
         self.assertEqual(r.json()["unit"], "sq ft")
 
+    def test_dimensions_keep_only_sane_measurements(self):
+        # a junk key or NaN would render as "NaN ft" on the listing card
+        r = self.client.post("/api/listings", json={
+            "material": "Wood", "quantity": 10,
+            "dimensions": {"length_mm": 2400, "width_mm": "nan", "height_mm": -5,
+                           "junk": 3, "kg": 12.5},
+        }, headers=self.headers)
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.json()["dimensions"], {"length_mm": 2400.0, "kg": 12.5})
+
 
 class TestListingQueryBounds(unittest.TestCase):
     def setUp(self):

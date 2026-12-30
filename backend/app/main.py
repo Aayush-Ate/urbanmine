@@ -2,8 +2,11 @@
 # Run from backend/ with: python -m uvicorn app.main:app --port 8000
 
 import io
+import logging
 import os
 import re
+import threading
+import time
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -16,9 +19,13 @@ try:
 except ImportError:
     pass
 
-from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, Request, Response, UploadFile
+from fastapi import (
+    BackgroundTasks, Depends, FastAPI, File, Form, HTTPException, Query, Request, Response,
+    UploadFile,
+)
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
+from starlette.concurrency import run_in_threadpool
 
 from app.ai.vision import AnalysisUnavailable, _last_debug, detect_materials, provider_name
 from app.auth import (
@@ -36,6 +43,7 @@ from app.schemas import (
     BuyerRequest, ListingConfirm, ListingPatch, LoginRequest, MatchRequest,
     RegisterRequest, RequestPatch,
 )
+from app.storage.cleanup import prune_orphans
 from app.storage.images import THUMB_MAX, photo_jpeg
 from app.storage.store import (
     DATABASE_URL, UPLOAD_DIR, db_lock, delete_image, load_db, load_image, save_db, save_image,
@@ -75,6 +83,11 @@ REGISTER_LIMIT = SlidingWindow(limit=int(os.getenv("REGISTER_PER_5_MIN", "200"))
 # Active listings older than this are marked expired and hidden from search,
 # match and new requests. Owners can renew by PATCHing status back to active.
 LISTING_TTL_DAYS = float(os.getenv("LISTING_TTL_DAYS", "30"))
+
+# Uploaded photos nobody ever published are removed once they are this old,
+# swept at most once per interval so analyze stays fast. 0 hours disables it.
+ORPHAN_UPLOAD_HOURS = float(os.getenv("ORPHAN_UPLOAD_HOURS", "24"))
+ORPHAN_PRUNE_INTERVAL_S = float(os.getenv("ORPHAN_PRUNE_INTERVAL_S", "3600"))
 
 # In production the browser calls /api on its own origin (Vercel rewrites it to
 # this service), so "*" is only needed for a tunnel or a phone on the LAN.
@@ -198,6 +211,28 @@ def _fresh_db():
     return db
 
 
+_prune_last = 0.0
+_prune_lock = threading.Lock()
+
+
+def _maybe_prune_orphans():
+    """Drop uploads no listing points at any more, at most once per interval."""
+    global _prune_last
+    if ORPHAN_UPLOAD_HOURS <= 0:
+        return
+    if time.monotonic() - _prune_last < ORPHAN_PRUNE_INTERVAL_S:
+        return
+    with _prune_lock:
+        if time.monotonic() - _prune_last < ORPHAN_PRUNE_INTERVAL_S:
+            return
+        _prune_last = time.monotonic()
+    try:
+        prune_orphans(ORPHAN_UPLOAD_HOURS * 3600)
+    except Exception:
+        # Housekeeping must never turn a photo upload into a 500.
+        logging.getLogger(__name__).warning("orphan upload cleanup failed", exc_info=True)
+
+
 def _analysis_rejected(error):
     # Shape /api/analyze returns when a photo cannot be read at all. The UI
     # reads `error`, and the test suite pins this contract.
@@ -208,7 +243,7 @@ def _analysis_rejected(error):
 
 
 @app.post("/api/analyze")
-async def analyze(request: Request,
+async def analyze(request: Request, background: BackgroundTasks,
                   file: UploadFile = File(...),
                   # optional on purpose: a photo with no point is honest, and the
                   # server must never invent a city for it
@@ -292,7 +327,11 @@ async def analyze(request: Request,
     # UI. If no engine can read it, say so: an empty list would look like a
     # clean site rather than a failed request.
     try:
-        dets, model, others, is_site, verification = detect_materials(raw)
+        # The hosted call is blocking network I/O; off the event loop so other
+        # requests (health, listings) do not freeze behind a 30s model timeout.
+        dets, model, others, is_site, verification = await run_in_threadpool(
+            detect_materials, raw
+        )
     except AnalysisUnavailable as e:
         return JSONResponse(
             status_code=503,
@@ -321,6 +360,8 @@ async def analyze(request: Request,
     if debug:
         resp["debug"] = _last_debug
 
+    # Run after the response is sent; the task itself is throttled.
+    background.add_task(_maybe_prune_orphans)
     return resp
 
 
@@ -567,9 +608,10 @@ def create_request(r: BuyerRequest, user: dict = Depends(get_current_user)):
 
 
 @app.get("/api/requests")
-def list_requests(user: dict = Depends(get_current_user)):
+def list_requests(request: Request, user: dict = Depends(get_current_user)):
     # return requests relevant to the logged-in user (incoming for owned listings, outgoing sent by user)
-    db = load_db()
+    # get_current_user already loaded the store for this request; reuse it
+    db = getattr(request.state, "db", None) or load_db()
     owned_ids = {l["id"] for l in db["listings"] if l.get("owner_id") == user["id"]}
     out = []
     for r in db["requests"]:

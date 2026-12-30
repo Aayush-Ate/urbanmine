@@ -17,7 +17,10 @@ that into a 503 rather than pretending the site is empty.
 import base64
 import io
 import json
+import math
 import os
+import time
+import urllib.error
 import urllib.request
 
 from PIL import Image, ImageOps
@@ -39,6 +42,11 @@ MAX_SIDE = 1024
 # site. Reset by every call.
 last_error = ""
 TIMEOUT_S = float(os.getenv("VLM_TIMEOUT_S", "30"))
+# One retry on a transient failure (429/5xx/network) is enough to ride out a
+# blip without making a user wait twice as long: retries share TIMEOUT_S.
+MAX_RETRIES = max(0, min(3, int(os.getenv("VLM_MAX_RETRIES", "1"))))
+RETRY_BACKOFF_S = max(0.0, float(os.getenv("VLM_RETRY_BACKOFF_S", "0.5")))
+RETRYABLE_STATUS = {429, 500, 502, 503, 504}
 # Gemini 3.8 Flash thinks at "medium" by default, which blew past the request
 # timeout on a single-photo classification. Low is enough to name materials and
 # is quick; a model that rejects the field falls back on the retry below.
@@ -111,7 +119,8 @@ Rules:
 - One board, slab or panel that fills the frame is a valid entry. Name the object
   that fills the photo and price it in its own unit.
 - Only say is_construction_site false for a bedroom, living room, person, pet or
-  food with no building material in frame.
+  food with no building material in frame. When it is false, return an empty
+  materials list.
 - List at most 6 materials. Fewer, confident entries beat a long guess.
 - Only list material you can actually see, never what a site usually contains."""
 
@@ -140,8 +149,30 @@ def _ask(image_b64):
         method="POST",
         headers={"Content-Type": "application/json", "x-goog-api-key": api_key()},
     )
-    with urllib.request.urlopen(req, timeout=TIMEOUT_S) as resp:
-        return json.loads(resp.read().decode())
+    # One deadline for the whole call, retries included, so a retry cannot
+    # double the time a user waits or a worker is occupied.
+    deadline = time.monotonic() + TIMEOUT_S
+    attempts = 1 + MAX_RETRIES
+    last_exc = None
+    for attempt in range(attempts):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        try:
+            with urllib.request.urlopen(req, timeout=remaining) as resp:
+                return json.loads(resp.read().decode())
+        except urllib.error.HTTPError as e:
+            last_exc = e
+            if e.code not in RETRYABLE_STATUS or attempt == attempts - 1:
+                raise
+        except (json.JSONDecodeError, urllib.error.URLError, TimeoutError, OSError) as e:
+            last_exc = e
+            if attempt == attempts - 1:
+                raise
+        pause = min(RETRY_BACKOFF_S * (attempt + 1), max(0.0, deadline - time.monotonic()))
+        if pause > 0:
+            time.sleep(pause)
+    raise last_exc or TimeoutError("vision request deadline reached")
 
 
 def _answer_text(payload):
@@ -185,16 +216,29 @@ def _quantity(name, raw):
         q = float(raw)
     except (TypeError, ValueError):
         q = 0.0
-    if q <= 0:
+    # "nan" would survive <= 0 and min() and serialize as invalid JSON
+    if not math.isfinite(q) or q <= 0:
         return None
     ceiling = FULL_QTY.get(name, 100)
     q = min(q, ceiling)
     return int(round(q)) if MATERIAL_META[name]["measure"] in ("pieces", "weight") else round(q, 1)
 
 
+def _confidence(raw, default=0.5):
+    try:
+        c = float(raw if raw is not None else default)
+    except (TypeError, ValueError):
+        return default
+    if not math.isfinite(c):
+        return default
+    return min(max(c, 0.05), 1.0)
+
+
 def _shape(answer):
     """Turn the model's JSON into the list /api/analyze already returns."""
-    raw_materials = answer.get("materials") if isinstance(answer, dict) else None
+    if not isinstance(answer, dict):
+        answer = {}
+    raw_materials = answer.get("materials")
     best = {}
     for item in raw_materials or []:
         if not isinstance(item, dict):
@@ -205,11 +249,7 @@ def _shape(answer):
         qty = _quantity(name, item.get("quantity"))
         if qty is None:
             continue
-        try:
-            conf = float(item.get("confidence", 0.5))
-        except (TypeError, ValueError):
-            conf = 0.5
-        conf = min(max(conf, 0.05), 1.0)
+        conf = _confidence(item.get("confidence"))
         condition = item.get("condition") if item.get("condition") in CONDITION_PRICE else "Good"
         note = item.get("note") if isinstance(item.get("note"), str) else ""
         candidate = {
@@ -249,14 +289,20 @@ def _shape(answer):
     for item in answer.get("not_construction") or []:
         if not isinstance(item, dict) or not isinstance(item.get("label"), str):
             continue
-        try:
-            c = float(item.get("confidence", 0.5))
-        except (TypeError, ValueError):
-            c = 0.5
-        others.append({"label": item["label"][:40], "confidence": round(min(max(c, 0.05), 1.0), 2)})
+        others.append({"label": item["label"][:40],
+                       "confidence": round(_confidence(item.get("confidence")), 2)})
+
+    # A household frame must never leave publishable detections behind: if the
+    # model says it is not a site, drop what it named instead of trusting the
+    # UI to hide it.
+    declared_site = answer.get("is_construction_site")
+    dropped = 0
+    if declared_site is False and dets:
+        dropped = len(dets)
+        dets = []
 
     # A frame with no material is not a site, whatever the field says.
-    is_site = bool(answer.get("is_construction_site")) and bool(dets)
+    is_site = declared_site is not False and bool(dets)
     checked = len([m for m in raw_materials or [] if isinstance(m, dict)]) + len(others)
     return {
         "dets": dets,
@@ -264,7 +310,7 @@ def _shape(answer):
         "is_site": is_site,
         "verification": {
             "checked": checked,
-            "rejected": len(others),
+            "rejected": len(others) + dropped,
             "kept": len(dets),
         },
         "model": f"vlm:{model_id()}",

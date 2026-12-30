@@ -127,7 +127,7 @@ a deployed instance.
 | 30 | Low | A failed disk write in `/api/analyze` returned 500 even though the image is also stored in Postgres. | **Fixed** — the disk is treated as a warm cache; the durable copy is enough. |
 | 31 | Low | Deleting a listing checked photo reuse with a substring test, so `/uploads/xabc.jpg` kept `/uploads/abc.jpg` alive forever. | **Fixed** — file names are compared whole. |
 | 32 | Low | A whitespace-only `title` or `unit` was stored as-is on a listing. | **Fixed** — trimmed, with the generated title / catalog unit as fallback. |
-| 33 | Medium | Anonymous `/api/analyze` calls write a photo and thumbnail to durable storage, and nothing ever removes photos that never became a listing. | **Open** — needs a retention job (age-based GC of unreferenced uploads). |
+| 33 | Medium | Anonymous `/api/analyze` calls write a photo and thumbnail to durable storage, and nothing ever removes photos that never became a listing. | **Fixed** — Round 5 orphan sweep |
 | 34 | Low | The `debug` flag on `/api/analyze` is a form field, so the Cloudflare rule matching `debug=1` in the query string does not block it. The payload is only provider/verification/site flags, but the surface is still unbounded. | **Open** — gate the field or remove it once nothing reads it. |
 
 **Body cap (`app/core/bodycap.py`).** Pure ASGI middleware; checks a declared
@@ -146,6 +146,44 @@ lat/lng in range); `/api/analyze` form lat/lng/address are bounded too.
 
 Tests: `tests/test_bodycap.py`, plus new cases in `tests/test_security.py`,
 `tests/test_listing_delete.py`, `tests/test_hardening.py`. Suite is 136 tests.
+
+## Round 5 — 30 December 2026 (AI path, uploads, read path)
+
+A pass over the hosted-model path and the storage lifecycle. The same rules:
+in-process app, throwaway `data.json` and temp upload dirs, nothing sent to a
+deployed instance.
+
+| # | Severity | Finding | Status |
+|---|---|---|---|
+| 35 | Medium | `/api/analyze` is `async` but called the blocking `urllib` model request inline, so one photo waiting on a 30 s model timeout froze every other request on that worker (health, listings, other photos). | **Fixed** — detection runs in the threadpool; the event loop stays free. |
+| 36 | Medium | Uploading the same photo twice paid the hosted model twice; nothing deduplicated identical bytes. | **Fixed** — bounded in-memory LRU (`app/ai/cache.py`) keyed by model id + sha256 of the image; failures are not cached. |
+| 37 | Medium | A transient 429/5xx/network blip became an immediate 503, and a naive retry would double the timeout budget. | **Fixed** — one retry for retryable statuses and network/JSON errors, sharing one overall deadline. Permanent 4xx is not retried. |
+| 38 | Medium | The model's JSON was trusted for numbers: a `"nan"` or infinite quantity/confidence passed `<= 0`/`min()` and could serialize as invalid JSON. | **Fixed** — `math.isfinite` guards; bad values are dropped or fall back to the default confidence. |
+| 39 | Medium | A reply with `is_construction_site: false` still returned its named materials as detections, so the UI could publish a household frame. | **Fixed** — an explicit not-a-site answer clears detections and counts them as rejected. |
+| 40 | Medium | Uploads from `/api/analyze` that never became listings accumulated forever in the upload dir / Postgres. | **Fixed** — orphan sweep removes unreferenced generated images older than `ORPHAN_UPLOAD_HOURS` (default 24 h), throttled to once per `ORPHAN_PRUNE_INTERVAL_S` and run as a background task after analyze; files a listing still points at are kept. |
+| 41 | Low | Every authenticated read loaded the store twice (`get_current_user`, then the route). | **Fixed** — the auth dependency stashes the snapshot on `request.state`; `/api/requests` reuses it. |
+| 42 | Low | Listing `dimensions` accepted any dict, so junk keys or NaN could render as "NaN ft" on a card. | **Fixed** — schema keeps only the five known measurements, finite and positive, bounded. |
+
+**Hosted model (`app/ai/vlm.py`, `app/ai/vision.py`).** `VLM_TIMEOUT_S` is now a
+whole-call deadline shared by retries (`VLM_MAX_RETRIES`, default 1;
+`VLM_RETRY_BACKOFF_S`, default 0.5). `analyze` hands detection to a worker
+thread. The camera-side cache is per instance and in memory, like the rate
+limiter: a restart forgets it and two instances keep separate entries.
+
+**Uploads (`app/storage/cleanup.py`, `app/storage/store.py`).** `prune_images`
+removes only generated `[A-Za-z0-9]{1,40}.jpg` names, only when older than the
+cutoff and not referenced by any listing's `image_url`/`thumb_url`; Postgres
+rows use the same rule. A failure in housekeeping is logged and never turns an
+upload into a 500.
+
+**Reply validation (`app/ai/vlm.py`, `app/schemas.py`).** Non-finite numbers
+are dropped or defaulted; an explicit `is_construction_site: false` clears
+detections; listing `dimensions` are sanitised to `length_mm`, `width_mm`,
+`height_mm`, `kg`, `pieces`.
+
+Tests: `tests/test_phase2.py`, new cases in `tests/test_vlm.py`,
+`tests/test_security.py`; `tests/test_analyze.py` now uses temp upload dirs so
+the sweep never touches real photos. Suite is 167 tests.
 
 ## What changed
 

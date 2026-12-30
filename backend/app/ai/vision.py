@@ -18,10 +18,16 @@ stays is the public surface main.py and the tests use:
 A photo the model cannot read raises AnalysisUnavailable. Returning an empty
 list instead would tell the user "clean site", which is a lie.
 """
+import copy
+
 from app.ai import vlm
+from app.ai.cache import AnalysisCache
 
 # filled by detect_materials, returned by /api/analyze with debug=1
 _last_debug = {}
+
+# Repeated uploads of the same bytes should not pay the hosted model twice.
+_cache = AnalysisCache()
 
 
 class AnalysisUnavailable(RuntimeError):
@@ -43,16 +49,23 @@ def detect_materials(image_bytes):
         )
 
     _last_debug.clear()
-    hosted = vlm.vlm_detect(image_bytes)
-    if not hosted:
-        raise AnalysisUnavailable(
-            vlm.last_error or "The vision model did not answer. Try the photo again."
-        )
+    key = _cache.key(vlm.model_id(), image_bytes)
+    cached = _cache.get(key)
+    if cached is None:
+        hosted = vlm.vlm_detect(image_bytes)
+        if not hosted:
+            raise AnalysisUnavailable(
+                vlm.last_error or "The vision model did not answer. Try the photo again."
+            )
+        # Four is what the UI lists; anything beyond that is the model padding.
+        result = (hosted["dets"][:4], hosted["model"], hosted["others"],
+                  hosted["is_site"], hosted["verification"])
+        # Store a copy so a caller mutating its result cannot poison the cache.
+        _cache.put(key, copy.deepcopy(result))
+    else:
+        result = copy.deepcopy(cached)
 
-    _last_debug["provider"] = hosted["model"]
-    _last_debug["verification"] = hosted["verification"]
-    _last_debug["is_construction_site"] = hosted["is_site"]
-
-    # Four is what the UI lists; anything beyond that is the model padding.
-    return (hosted["dets"][:4], hosted["model"], hosted["others"],
-            hosted["is_site"], hosted["verification"])
+    _last_debug["provider"] = result[1]
+    _last_debug["verification"] = result[4]
+    _last_debug["is_construction_site"] = result[3]
+    return result

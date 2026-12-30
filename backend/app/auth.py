@@ -12,7 +12,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Optional
 
 import jwt
-from fastapi import Depends, HTTPException
+from fastapi import Depends, HTTPException, Request
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
 from app.storage.store import load_db
@@ -105,6 +105,7 @@ def public_user(user: dict) -> dict:
 
 
 def get_current_user(
+    request: Request,
     credentials: Optional[HTTPAuthorizationCredentials] = Depends(_bearer),
 ) -> dict:
     if not credentials or credentials.scheme.lower() != "bearer":
@@ -122,4 +123,7 @@ def get_current_user(
     user = next((u for u in db["users"] if u["id"] == uid), None)
     if not user:
         raise HTTPException(status_code=401, detail="User not found")
+    # A read-only route can reuse this snapshot instead of reading the store a
+    # second time in the same request.
+    request.state.db = db
     return user

@@ -59,7 +59,7 @@ python -m uvicorn app.main:app --port 8000
 
 ```bash
 cd backend
-python -m pytest -q                           # 147 tests, all stdlib‑only; VLM stubbed
+python -m pytest -q                           # 167 tests, all stdlib‑only; VLM stubbed
 ```
 
 ### Docker
@@ -104,12 +104,16 @@ urbanmine/
 │   │   │   ├── catalog.py     16 materials: units, salvage prices, CO2, prompts, gates
 │   │   │   ├── scoring.py     distance + match score + quantity
 │   │   │   ├── ratelimit.py   per-client limit on the expensive route
-│   │   │   └── bodycap.py     refuse over-cap request bodies before parsing
+│   │   │   ├── bodycap.py     refuse over-cap request bodies before parsing
+│   │   │   ├── listings.py    expiry, duplicate guard, requested stock
+│   │   │   └── search.py      free-text search with catalog synonyms
 │   │   ├── ai/
+│   │   │   ├── cache.py       bounded in-memory cache of photo analyses
 │   │   │   ├── vision.py      Gemini‑only: detect_materials / provider_name / AnalysisUnavailable / _last_debug
 │   │   │   └── vlm.py         hosted model: vlm_detect / model_id / DEFAULT_CONFIG / last_error
 │   │   └── storage/
 │   │       ├── store.py       Postgres or data.json, plus the photo bytes
+│   │       ├── cleanup.py     delete uploads no listing references
 │   │       └── images.py      resize to 1600px, thumbnail to 480px
 │   ├── requirements.txt     still lists torch/ultralytics/transformers for the
 │   │                            legacy path; VLM‑only runs on requirements‑slim.txt
@@ -162,6 +166,10 @@ question does this file answer" in one sentence, the file is doing too much.
 | `app/ai/vlm.py` | What is in this photo, answered by a hosted model in one call? Validated against the catalog; returns `None` so the local path can take over. |
 | `app/core/ratelimit.py` | How often may one client call the expensive route? In‑memory sliding window, per instance. |
 | `app/core/bodycap.py` | How big may a request body be? Refuses over-cap `/api` bodies before multipart/JSON parsing. |
+| `app/core/listings.py` | Listing lifecycle: expiry, duplicate guard, requested stock. Pure, `now` passed in. |
+| `app/core/search.py` | Free-text search expanded with the catalog's buyer synonyms. Pure, no I/O. |
+| `app/ai/cache.py` | Has this photo already been analysed? Bounded in-memory LRU keyed by model + image hash. |
+| `app/storage/cleanup.py` | Which uploads has no listing used in a while? Finds and removes orphan photos. |
 | `app/storage/store.py` | Where do listings live? Postgres when `DATABASE_URL` is set, `data.json` when it is not. Same two functions either way. |
 | `app/storage/images.py` | How big is a stored photo? One bounded 1600px copy and one 480px thumbnail. |
 

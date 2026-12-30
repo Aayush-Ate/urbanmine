@@ -1,10 +1,15 @@
 """Test /api/analyze with stubbed AI models so it runs without downloading weights."""
 import io
+import tempfile
+import time
 import unittest
+from pathlib import Path
 from unittest import mock
 
 from fastapi.testclient import TestClient
 from PIL import Image
+
+from app.storage import store
 
 
 def make_photo_bytes():
@@ -19,6 +24,21 @@ class TestAnalyze(unittest.TestCase):
     def setUp(self):
         from app import main
         self.client = TestClient(main.app)
+        # uploads go to a temp dir so tests never write (or prune) real photos
+        self.tmp = tempfile.TemporaryDirectory()
+        self.real_main_dir = main.UPLOAD_DIR
+        self.real_store_dir = store.UPLOAD_DIR
+        self.real_last_prune = main._prune_last
+        main.UPLOAD_DIR = Path(self.tmp.name)
+        store.UPLOAD_DIR = Path(self.tmp.name)
+        main._prune_last = time.monotonic()
+
+    def tearDown(self):
+        from app import main
+        main.UPLOAD_DIR = self.real_main_dir
+        store.UPLOAD_DIR = self.real_store_dir
+        main._prune_last = self.real_last_prune
+        self.tmp.cleanup()
 
     def _post_photo(self, extra=None, debug=False):
         data = {"lat": "12.9716", "lng": "77.5946", "address": "Bengaluru"}

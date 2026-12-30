@@ -54,10 +54,13 @@ What the hosted call is asked for, and what is enforced on the reply:
 | A quantity | Clamped to that material's "whole frame" ceiling in `FULL_QTY`; zero or negative is dropped |
 | Condition | Must be Excellent/Good/Fair/Poor, else Good; the price is recomputed from `CONDITION_PRICE`, not trusted from the model |
 | A bbox | Must be four numbers inside 0–1 with a real area, else no box (an absent box means the UI shows the whole frame) |
-| "This is not a site" | `is_construction_site: false` and no detections, so nothing can be published |
+| "This is not a site" | `is_construction_site: false` clears any named materials to no detections, so nothing can be published |
 
-A timeout, a 500, or prose instead of JSON returns `None`, and the local passes
-run. A network blip costs seconds; it never becomes "no materials found".
+A timeout, a 500, or prose instead of JSON returns `None` and `/api/analyze`
+answers 503 — it never becomes "no materials found". One transient failure is
+retried inside the same `VLM_TIMEOUT_S` deadline, and identical photo bytes are
+served from a bounded in-memory cache (`app/ai/cache.py`) rather than paying
+the model twice.
 
 ## Local fallback: one floor per material (2026-11-07)
 
