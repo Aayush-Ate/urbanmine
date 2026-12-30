@@ -45,6 +45,8 @@ answers, it is doing too much.
 | `backend/app/core/search.py` | `matches_query(listing, query)` | Free-text listing search expanded with `SEARCH_SYNONYMS`. Pure, no I/O. |
 | `backend/app/ai/cache.py` | `AnalysisCache(max_entries, ttl_s)` | In-memory LRU keyed by model + image hash. Per instance, no persistence. |
 | `backend/app/storage/cleanup.py` | `prune_orphans(older_than_s)`, `referenced_fids(db)` | Removing uploads no listing points at any more. |
+| `backend/app/core/mailer.py` | `send_email(to, subject, body)`, `smtp_configured()` | SMTP delivery when configured; logs and returns False otherwise. Never raises. |
+| `backend/app/core/notifications.py` | `verify_email`, `reset_password`, `new_request`, `request_answered` | Plain-text email wording only, no I/O. |
 | `backend/app/storage/store.py` | `load_db()`, `save_db(db)`, `save_image`, `load_image`, `delete_image` | The Postgres/JSON seam. Reads fresh every call, no cache. |
 | `backend/app/storage/images.py` | `photo_jpeg(raw, max_side, quality)` | One bounded copy, one thumbnail. Pillow only. |
 | `frontend/src/App.jsx` | shell and five panels | Layout and API calls. Sizing maths belongs in `lib/measureMath.js`. |

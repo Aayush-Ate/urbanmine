@@ -29,19 +29,30 @@ from starlette.concurrency import run_in_threadpool
 
 from app.ai.vision import AnalysisUnavailable, _last_debug, detect_materials, provider_name
 from app.auth import (
-    create_access_token, get_current_user, hash_password, login_matches, public_user,
+    RESET_TTL_MIN, VERIFY_TTL_HOURS, clear_email_token, create_access_token, find_user,
+    find_user_by_email, find_user_with_token, get_current_user, hash_password, hash_token,
+    login_matches, new_email_token, public_profile, public_user, revoke_tokens, set_email_token,
+    verify_password,
 )
 from app.core.bodycap import BodyCapMiddleware
 from app.core.catalog import MATERIAL_META
 from app.core.listings import (
     duplicate_listing, expire_listings, next_expiry, request_quantity, stock_allows,
 )
+from app.core.mailer import send_email, smtp_configured
+from app.core.notifications import (
+    new_request as new_request_email,
+    request_answered as request_answered_email,
+    reset_password as reset_password_email,
+    verify_email as verify_email_message,
+)
 from app.core.ratelimit import SlidingWindow, client_ip
 from app.core.scoring import haversine_km, match_score
 from app.core.search import matches_query
 from app.schemas import (
-    BuyerRequest, ListingConfirm, ListingPatch, LoginRequest, MatchRequest,
-    RegisterRequest, RequestPatch,
+    AccountDelete, BuyerRequest, ForgotPassword, ListingConfirm, ListingPatch, LoginRequest,
+    MatchRequest, PasswordChange, ProfilePatch, RegisterRequest, ReportCreate, ReportPatch,
+    RequestPatch, ResetPassword, VerifyEmail,
 )
 from app.storage.cleanup import prune_orphans
 from app.storage.images import THUMB_MAX, photo_jpeg
@@ -79,6 +90,12 @@ LOGIN_LIMIT = SlidingWindow(limit=int(os.getenv("LOGIN_PER_5_MIN", "10")), windo
 # minutes still stops a loop while leaving shared/NAT addresses and test
 # suites well under the cap.
 REGISTER_LIMIT = SlidingWindow(limit=int(os.getenv("REGISTER_PER_5_MIN", "200")), window_s=300)
+
+# Reset, verification and resend emails cost SMTP quota and can pester an inbox.
+EMAIL_LIMIT = SlidingWindow(limit=int(os.getenv("EMAIL_PER_5_MIN", "30")), window_s=300)
+
+# Reports are rows in the same document; a cap stops one account flooding it.
+REPORT_LIMIT = SlidingWindow(limit=int(os.getenv("REPORTS_PER_HOUR", "20")), window_s=3600)
 
 # Active listings older than this are marked expired and hidden from search,
 # match and new requests. Owners can renew by PATCHing status back to active.
@@ -141,26 +158,34 @@ def root():
 
 
 @app.post("/api/auth/register")
-def register(payload: RegisterRequest, request: Request):
+def register(payload: RegisterRequest, request: Request, background: BackgroundTasks):
     if not REGISTER_LIMIT.allow(client_ip(request)):
         raise HTTPException(status_code=429,
                             detail="Too many sign-ups from this address. Wait five minutes, then try again.")
     # Hash before taking the lock: PBKDF2 is slow and does not touch the store.
     password_hash = hash_password(payload.password)
+    verify_token = new_email_token()
     with db_lock:
         db = load_db()
-        if any(u.get("email", "").lower() == payload.email for u in db["users"]):
+        if find_user_by_email(db, payload.email):
             raise HTTPException(status_code=409, detail="An account with this email already exists")
 
         user = {
             "id": str(uuid.uuid4())[:8],
             "name": payload.name,
             "email": payload.email,
+            "phone": "",
+            "company": "",
+            "email_verified": False,
+            "token_version": 0,
             "password_hash": password_hash,
             "created_at": datetime.now(timezone.utc).isoformat(),
         }
+        set_email_token(user, "verify", verify_token, VERIFY_TTL_HOURS * 60)
         db["users"].append(user)
         save_db(db)
+    subject, body = verify_email_message(user["name"], verify_token)
+    background.add_task(send_email, user["email"], subject, body)
     return {"token": create_access_token(user), "user": public_user(user)}
 
 
@@ -181,6 +206,173 @@ def login(payload: LoginRequest, request: Request):
 @app.get("/api/auth/me")
 def auth_me(user: dict = Depends(get_current_user)):
     return {"user": public_user(user)}
+
+
+@app.patch("/api/auth/me")
+def update_me(p: ProfilePatch, user: dict = Depends(get_current_user)):
+    with db_lock:
+        db = load_db()
+        current = find_user(db, user["id"])
+        if not current:
+            raise HTTPException(status_code=401, detail="User not found")
+        changes = p.model_dump(exclude_none=True)
+        for field in ("name", "phone", "company"):
+            if field in changes:
+                current[field] = changes[field]
+        save_db(db)
+    return {"user": public_user(current)}
+
+
+@app.get("/api/users/{uid}")
+def get_public_profile(uid: str):
+    # Contact card a buyer can open for a seller: no email, no token state.
+    db = load_db()
+    person = find_user(db, uid)
+    if not person:
+        raise HTTPException(status_code=404, detail="user not found")
+    return {"user": public_profile(person)}
+
+
+@app.post("/api/auth/change-password")
+def change_password(p: PasswordChange, user: dict = Depends(get_current_user)):
+    if not verify_password(p.current_password, user.get("password_hash", "")):
+        raise HTTPException(status_code=400, detail="Current password is incorrect")
+    new_hash = hash_password(p.new_password)
+    with db_lock:
+        db = load_db()
+        current = find_user(db, user["id"])
+        if not current:
+            raise HTTPException(status_code=401, detail="User not found")
+        current["password_hash"] = new_hash
+        clear_email_token(current, "reset")
+        # Every old session is revoked; this response carries the only live one.
+        revoke_tokens(current)
+        save_db(db)
+    return {"token": create_access_token(current), "user": public_user(current)}
+
+
+@app.post("/api/auth/logout-all")
+def logout_all(user: dict = Depends(get_current_user)):
+    with db_lock:
+        db = load_db()
+        current = find_user(db, user["id"])
+        if not current:
+            raise HTTPException(status_code=401, detail="User not found")
+        revoke_tokens(current)
+        save_db(db)
+    return {"ok": True}
+
+
+@app.post("/api/auth/forgot-password")
+def forgot_password(payload: ForgotPassword, request: Request, background: BackgroundTasks):
+    if not EMAIL_LIMIT.allow(f"forgot:{client_ip(request)}:{payload.email}"):
+        raise HTTPException(status_code=429,
+                            detail="Too many requests. Wait five minutes, then try again.")
+    token = new_email_token()
+    user = None
+    with db_lock:
+        db = load_db()
+        user = find_user_by_email(db, payload.email)
+        if user:
+            set_email_token(user, "reset", token, RESET_TTL_MIN)
+            save_db(db)
+    # Same 200 either way: the reply must not tell a stranger which emails exist.
+    if user:
+        subject, body = reset_password_email(user["name"], token)
+        background.add_task(send_email, user["email"], subject, body)
+    return {"ok": True}
+
+
+@app.post("/api/auth/reset-password")
+def reset_password(payload: ResetPassword, request: Request):
+    if not EMAIL_LIMIT.allow(f"reset:{client_ip(request)}"):
+        raise HTTPException(status_code=429,
+                            detail="Too many requests. Wait five minutes, then try again.")
+    token_hash = hash_token(payload.token)
+    with db_lock:
+        db = load_db()
+        target = find_user_with_token(db, "reset", token_hash)
+    if not target:
+        raise HTTPException(status_code=400, detail="This reset token is invalid or has expired")
+    new_hash = hash_password(payload.new_password)
+    with db_lock:
+        db = load_db()
+        target = find_user_with_token(db, "reset", token_hash)
+        if not target:
+            raise HTTPException(status_code=400, detail="This reset token is invalid or has expired")
+        target["password_hash"] = new_hash
+        clear_email_token(target, "reset")
+        revoke_tokens(target)
+        save_db(db)
+    return {"ok": True}
+
+
+@app.post("/api/auth/verify-email")
+def verify_email(payload: VerifyEmail, request: Request):
+    if not EMAIL_LIMIT.allow(f"verify:{client_ip(request)}"):
+        raise HTTPException(status_code=429,
+                            detail="Too many requests. Wait five minutes, then try again.")
+    token_hash = hash_token(payload.token)
+    with db_lock:
+        db = load_db()
+        user = find_user_with_token(db, "verify", token_hash)
+        if not user:
+            raise HTTPException(status_code=400,
+                                detail="This verification token is invalid or has expired")
+        user["email_verified"] = True
+        clear_email_token(user, "verify")
+        save_db(db)
+        result = public_user(user)
+    return {"ok": True, "user": result}
+
+
+@app.post("/api/auth/verify-email/resend")
+def resend_verification(request: Request, background: BackgroundTasks,
+                        user: dict = Depends(get_current_user)):
+    if not EMAIL_LIMIT.allow(f"resend:{client_ip(request)}"):
+        raise HTTPException(status_code=429,
+                            detail="Too many requests. Wait five minutes, then try again.")
+    token = new_email_token()
+    with db_lock:
+        db = load_db()
+        current = find_user(db, user["id"])
+        if not current:
+            raise HTTPException(status_code=401, detail="User not found")
+        if current.get("email_verified"):
+            return {"ok": True}
+        set_email_token(current, "verify", token, VERIFY_TTL_HOURS * 60)
+        save_db(db)
+    subject, body = verify_email_message(current["name"], token)
+    background.add_task(send_email, current["email"], subject, body)
+    return {"ok": True}
+
+
+@app.delete("/api/auth/me")
+def delete_me(payload: AccountDelete, user: dict = Depends(get_current_user)):
+    if not verify_password(payload.password, user.get("password_hash", "")):
+        raise HTTPException(status_code=400, detail="Password is incorrect")
+    uid = user["id"]
+    with db_lock:
+        db = load_db()
+        if not find_user(db, uid):
+            raise HTTPException(status_code=401, detail="User not found")
+        owned = {l["id"] for l in db["listings"] if l.get("owner_id") == uid}
+        db["listings"] = [l for l in db["listings"] if l.get("owner_id") != uid]
+        db["requests"] = [
+            r for r in db["requests"]
+            if r.get("listing_id") not in owned
+            and r.get("buyer_id") != uid
+            and r.get("owner_id") != uid
+        ]
+        if "reports" in db:
+            db["reports"] = [
+                rep for rep in db["reports"]
+                if rep.get("reporter_id") != uid and rep.get("listing_id") not in owned
+            ]
+        db["users"] = [u for u in db["users"] if u.get("id") != uid]
+        save_db(db)
+    # Listing photos are left to the orphan sweep, which already runs for uploads.
+    return {"deleted": uid}
 
 
 @app.get("/api/health")
@@ -563,8 +755,10 @@ def match(m: MatchRequest):
 
 
 @app.post("/api/requests")
-def create_request(r: BuyerRequest, user: dict = Depends(get_current_user)):
+def create_request(r: BuyerRequest, background: BackgroundTasks,
+                   user: dict = Depends(get_current_user)):
     # buyer clicks request material, this creates a pending request
+    owner = None
     with db_lock:
         db = _fresh_db()
         listing = next((l for l in db["listings"] if l["id"] == r.listing_id), None)
@@ -588,6 +782,7 @@ def create_request(r: BuyerRequest, user: dict = Depends(get_current_user)):
             raise HTTPException(status_code=409,
                                 detail="You already have a pending request for this listing")
 
+        owner = find_user(db, listing.get("owner_id"))
         req = {
             "id": str(uuid.uuid4())[:8],
             "listing_id": r.listing_id,
@@ -604,6 +799,13 @@ def create_request(r: BuyerRequest, user: dict = Depends(get_current_user)):
         }
         db["requests"].insert(0, req)
         save_db(db)
+    if owner:
+        subject, body = new_request_email(
+            owner_name=owner["name"], listing_title=req["listing_title"],
+            buyer_name=req["buyer_name"], buyer_type=req["buyer_type"],
+            quantity=req["quantity"], message=req["message"],
+        )
+        background.add_task(send_email, owner["email"], subject, body)
     return req
 
 
@@ -643,43 +845,144 @@ def _apply_request_acceptance(db, req):
 
 
 @app.patch("/api/requests/{rid}")
-def patch_request(rid: str, p: RequestPatch, user: dict = Depends(get_current_user)):
+def patch_request(rid: str, p: RequestPatch, background: BackgroundTasks,
+                  user: dict = Depends(get_current_user)):
     # contractor accepts or declines a request for a listing they own
+    answered = None
+    buyer = None
     with db_lock:
         db = _fresh_db()
         for r in db["requests"]:
-            if r["id"] == rid:
-                listing = next((l for l in db["listings"] if l["id"] == r.get("listing_id")), None)
-                if not listing or listing.get("owner_id") != user["id"]:
-                    raise HTTPException(status_code=403, detail="Only the listing owner can respond to this request")
-                prev_status = r.get("status")
-                # Accepted or declined is final. Flipping accepted → declined →
-                # accepted re-ran the stock deduction on the same request and
-                # silently lost inventory twice.
-                if prev_status != "pending" and p.status != prev_status:
-                    raise HTTPException(status_code=409, detail="This request was already answered")
-                if prev_status == "pending" and p.status == "accepted":
-                    if listing.get("status", "active") != "active":
-                        raise HTTPException(status_code=409,
-                                            detail="This listing is no longer available")
-                    # two pending requests can both claim the same pile; the
-                    # second acceptance must not oversell what is left
-                    if not stock_allows(listing, r.get("quantity")):
-                        raise HTTPException(
-                            status_code=409,
-                            detail=f"Only {float(listing.get('quantity', 0)):g} left in this listing",
-                        )
-                    _apply_request_acceptance(db, r)
-                r["status"] = p.status
-                save_db(db)
-                return {**r, "direction": "incoming"}
-    raise HTTPException(status_code=404, detail="request not found")
+            if r["id"] != rid:
+                continue
+            listing = next((l for l in db["listings"] if l["id"] == r.get("listing_id")), None)
+            if not listing or listing.get("owner_id") != user["id"]:
+                raise HTTPException(status_code=403, detail="Only the listing owner can respond to this request")
+            prev_status = r.get("status")
+            # Accepted or declined is final. Flipping accepted → declined →
+            # accepted re-ran the stock deduction on the same request and
+            # silently lost inventory twice.
+            if prev_status != "pending" and p.status != prev_status:
+                raise HTTPException(status_code=409, detail="This request was already answered")
+            if prev_status == "pending" and p.status == "accepted":
+                if listing.get("status", "active") != "active":
+                    raise HTTPException(status_code=409,
+                                        detail="This listing is no longer available")
+                # two pending requests can both claim the same pile; the
+                # second acceptance must not oversell what is left
+                if not stock_allows(listing, r.get("quantity")):
+                    raise HTTPException(
+                        status_code=409,
+                        detail=f"Only {float(listing.get('quantity', 0)):g} left in this listing",
+                    )
+                _apply_request_acceptance(db, r)
+            changed = prev_status == "pending" and p.status in ("accepted", "declined")
+            r["status"] = p.status
+            save_db(db)
+            answered = {**r, "direction": "incoming"}
+            if changed:
+                buyer = find_user(db, r.get("buyer_id"))
+            break
+    if answered is None:
+        raise HTTPException(status_code=404, detail="request not found")
+    if buyer and answered.get("status") in ("accepted", "declined"):
+        subject, body = request_answered_email(
+            buyer_name=answered.get("buyer_name") or buyer["name"],
+            listing_title=answered.get("listing_title", ""),
+            status=answered["status"], seller_name=user["name"],
+            seller_company=user.get("company", ""), seller_phone=user.get("phone", ""),
+        )
+        background.add_task(send_email, buyer["email"], subject, body)
+    return answered
 
 
 @app.get("/api/materials")
 def materials():
     # return all 16 materials so frontend can show them in dropdowns
     return [{"name": k, **v} for k, v in MATERIAL_META.items()]
+
+
+# ---------------------------------------------------------------- moderation
+
+def _is_admin(user: dict) -> bool:
+    admins = {e.strip().lower() for e in os.getenv("ADMIN_EMAILS", "").split(",") if e.strip()}
+    if user.get("email", "").lower() not in admins:
+        return False
+    # With a mail server configured, an admin address must be verified first:
+    # otherwise anyone could sign up with that address and take the role.
+    # Without SMTP nobody could verify, so the env list is the whole gate.
+    return bool(user.get("email_verified")) or not smtp_configured()
+
+
+@app.post("/api/listings/{lid}/reports")
+def create_report(lid: str, payload: ReportCreate, user: dict = Depends(get_current_user)):
+    if not REPORT_LIMIT.allow(user["id"]):
+        raise HTTPException(status_code=429,
+                            detail="Too many reports. Wait an hour, then try again.")
+    with db_lock:
+        db = _fresh_db()
+        listing = next((l for l in db["listings"] if l["id"] == lid), None)
+        if not listing:
+            raise HTTPException(status_code=404, detail="listing not found")
+        if listing.get("owner_id") == user["id"]:
+            raise HTTPException(status_code=400, detail="You cannot report your own listing")
+        reports = db.get("reports", [])
+        if any(rep.get("listing_id") == lid and rep.get("reporter_id") == user["id"]
+               and rep.get("status") == "open" for rep in reports):
+            raise HTTPException(status_code=409, detail="You already reported this listing")
+        report = {
+            "id": str(uuid.uuid4())[:8],
+            "listing_id": lid,
+            "listing_title": listing.get("title", ""),
+            "reporter_id": user["id"],
+            "reporter_name": user["name"],
+            "reason": payload.reason,
+            "message": payload.message.strip(),
+            "status": "open",
+            "created_at": _now().isoformat(),
+        }
+        db.setdefault("reports", []).insert(0, report)
+        save_db(db)
+    return report
+
+
+@app.get("/api/admin/reports")
+def admin_list_reports(status: Optional[str] = Query(None, pattern="^(open|resolved|dismissed)$"),
+                       user: dict = Depends(get_current_user)):
+    if not _is_admin(user):
+        raise HTTPException(status_code=403, detail="Admin access required")
+    db = load_db()
+    reports = db.get("reports", [])
+    if status:
+        reports = [r for r in reports if r.get("status") == status]
+    return reports
+
+
+@app.patch("/api/admin/reports/{rid}")
+def admin_patch_report(rid: str, p: ReportPatch, user: dict = Depends(get_current_user)):
+    if not _is_admin(user):
+        raise HTTPException(status_code=403, detail="Admin access required")
+    with db_lock:
+        db = load_db()
+        report = next((r for r in db.get("reports", []) if r.get("id") == rid), None)
+        if not report:
+            raise HTTPException(status_code=404, detail="report not found")
+        report["status"] = p.status
+        if p.status == "open":
+            report.pop("resolved_by", None)
+            report.pop("resolved_at", None)
+        else:
+            report["resolved_by"] = user["id"]
+            report["resolved_at"] = _now().isoformat()
+        if p.hide_listing:
+            listing = next((l for l in db["listings"]
+                            if l["id"] == report.get("listing_id")), None)
+            if listing:
+                # draft is hidden from marketplace, match and new requests
+                listing["status"] = "draft"
+                report["action"] = "listing_hidden"
+        save_db(db)
+    return report
 
 
 # this serves photos at /uploads/filename.

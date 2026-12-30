@@ -21,6 +21,10 @@ PBKDF2_ITERATIONS = 200_000
 TOKEN_TTL_DAYS = 7
 JWT_ALG = "HS256"
 
+# How long an emailed single-use token stays valid.
+RESET_TTL_MIN = float(os.getenv("PASSWORD_RESET_TTL_MIN", "30"))
+VERIFY_TTL_HOURS = float(os.getenv("EMAIL_VERIFY_TTL_HOURS", "24"))
+
 _bearer = HTTPBearer(auto_error=False)
 
 # WHY no fixed fallback key: a constant in the source is a public key. Anyone
@@ -86,6 +90,8 @@ def create_access_token(user: dict) -> str:
         "sub": user["id"],
         "email": user["email"],
         "name": user["name"],
+        # Bumped by password change / logout-all; older tokens stop matching.
+        "ver": int(user.get("token_version", 0)),
         "iat": now,
         "exp": now + timedelta(days=TOKEN_TTL_DAYS),
     }
@@ -96,11 +102,92 @@ def decode_access_token(token: str) -> dict:
     return jwt.decode(token, _jwt_secret(), algorithms=[JWT_ALG])
 
 
+def revoke_tokens(user: dict) -> int:
+    """Invalidate every token already issued to this user."""
+    user["token_version"] = int(user.get("token_version", 0)) + 1
+    return user["token_version"]
+
+
+def new_email_token() -> str:
+    return secrets.token_urlsafe(32)
+
+
+def hash_token(token: str) -> str:
+    # Only the hash is stored: a leaked data.json cannot be turned into a reset.
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
+def expiry_after(minutes: float) -> str:
+    return (datetime.now(timezone.utc) + timedelta(minutes=minutes)).isoformat()
+
+
+def _not_expired(value) -> bool:
+    if not isinstance(value, str):
+        return False
+    try:
+        when = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return False
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=timezone.utc)
+    return when > datetime.now(timezone.utc)
+
+
+def set_email_token(user: dict, kind: str, token: str, minutes: float) -> None:
+    """Store a single-use hashed token (`verify` or `reset`) with an expiry."""
+    user[f"{kind}_token_hash"] = hash_token(token)
+    user[f"{kind}_expires_at"] = expiry_after(minutes)
+
+
+def clear_email_token(user: dict, kind: str) -> None:
+    user.pop(f"{kind}_token_hash", None)
+    user.pop(f"{kind}_expires_at", None)
+
+
+def token_matches(user: dict, token_hash: str, kind: str) -> bool:
+    stored = user.get(f"{kind}_token_hash")
+    if not isinstance(stored, str) or not stored:
+        return False
+    if not _not_expired(user.get(f"{kind}_expires_at")):
+        return False
+    return hmac.compare_digest(stored, token_hash)
+
+
+def find_user(db: dict, uid: str):
+    return next((u for u in db.get("users", []) if u.get("id") == uid), None)
+
+
+def find_user_by_email(db: dict, email: str):
+    wanted = (email or "").strip().lower()
+    return next((u for u in db.get("users", []) if u.get("email", "").lower() == wanted), None)
+
+
+def find_user_with_token(db: dict, kind: str, token_hash: str):
+    for user in db.get("users", []):
+        if token_matches(user, token_hash, kind):
+            return user
+    return None
+
+
 def public_user(user: dict) -> dict:
     return {
         "id": user["id"],
         "name": user["name"],
         "email": user["email"],
+        "phone": user.get("phone", ""),
+        "company": user.get("company", ""),
+        "email_verified": bool(user.get("email_verified", False)),
+    }
+
+
+def public_profile(user: dict) -> dict:
+    # Public view: never exposes the account email or any token state.
+    return {
+        "id": user["id"],
+        "name": user["name"],
+        "company": user.get("company", ""),
+        "phone": user.get("phone", ""),
+        "email_verified": bool(user.get("email_verified", False)),
     }
 
 
@@ -120,9 +207,12 @@ def get_current_user(
         raise HTTPException(status_code=401, detail="Invalid token")
 
     db = load_db()
-    user = next((u for u in db["users"] if u["id"] == uid), None)
+    user = find_user(db, uid)
     if not user:
         raise HTTPException(status_code=401, detail="User not found")
+    # A password change or logout-all bumps token_version; old tokens die here.
+    if int(payload.get("ver", 0)) != int(user.get("token_version", 0)):
+        raise HTTPException(status_code=401, detail="Invalid or expired token")
     # A read-only route can reuse this snapshot instead of reading the store a
     # second time in the same request.
     request.state.db = db

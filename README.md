@@ -17,7 +17,7 @@ buyer → Marketplace / Smart Match → POST /api/requests → contractor accept
 - **Frontend**: React 18 + Vite 5, Cesium 3D globes, GSAP minimal motions
 - **Backend**: FastAPI container on Vercel (slim image, ~655 MB), Neon Postgres (or `data.json` fallback)
 - **Vision**: One hosted Gemini model (`gemini-3.5-flash-lite` by default, `VLM_MODEL` can switch to `gemini-4-hydrogen` if desired). The four local passes (YOLOv8n, YOLOE/World, colour, CLIP) are gone — no torch, ultralytics, transformers, or CLIP dependency is required for the default path. A `requirements-slim.txt` keeps only the runtime deps.
-- **Auth**: JWT sessions via `/api/auth/register`, `/api/auth/login`, `/api/auth/me`
+- **Auth**: JWT sessions via `/api/auth/register`, `/api/auth/login`, `/api/auth/me`, with profile editing, password reset, email verification, logout-all and a public seller profile
 - **Measure**: 4‑corner perspective ruler (restored from pre‑zip tarball) + 2‑tap ruler; math in `src/lib/measureMath.js`
 - **Illustrations**: Four unDraw‑style SVG cards (sign‑in, upload, no‑matches, analysis error), recoloured to the app amber accent (`#fbb833`)
 
@@ -59,7 +59,7 @@ python -m uvicorn app.main:app --port 8000
 
 ```bash
 cd backend
-python -m pytest -q                           # 167 tests, all stdlib‑only; VLM stubbed
+python -m pytest -q                           # 187 tests, all stdlib‑only; VLM stubbed
 ```
 
 ### Docker
@@ -106,7 +106,9 @@ urbanmine/
 │   │   │   ├── ratelimit.py   per-client limit on the expensive route
 │   │   │   ├── bodycap.py     refuse over-cap request bodies before parsing
 │   │   │   ├── listings.py    expiry, duplicate guard, requested stock
-│   │   │   └── search.py      free-text search with catalog synonyms
+│   │   │   ├── search.py      free-text search with catalog synonyms
+│   │   │   ├── mailer.py      SMTP delivery when configured, log otherwise
+│   │   │   └── notifications.py plain-text email wording
 │   │   ├── ai/
 │   │   │   ├── cache.py       bounded in-memory cache of photo analyses
 │   │   │   ├── vision.py      Gemini‑only: detect_materials / provider_name / AnalysisUnavailable / _last_debug
@@ -169,6 +171,8 @@ question does this file answer" in one sentence, the file is doing too much.
 | `app/core/listings.py` | Listing lifecycle: expiry, duplicate guard, requested stock. Pure, `now` passed in. |
 | `app/core/search.py` | Free-text search expanded with the catalog's buyer synonyms. Pure, no I/O. |
 | `app/ai/cache.py` | Has this photo already been analysed? Bounded in-memory LRU keyed by model + image hash. |
+| `app/core/mailer.py` | How does email leave the server? SMTP when configured, a log line otherwise; never raises. |
+| `app/core/notifications.py` | What do the emails say? Plain-text account and request messages, no I/O. |
 | `app/storage/cleanup.py` | Which uploads has no listing used in a while? Finds and removes orphan photos. |
 | `app/storage/store.py` | Where do listings live? Postgres when `DATABASE_URL` is set, `data.json` when it is not. Same two functions either way. |
 | `app/storage/images.py` | How big is a stored photo? One bounded 1600px copy and one 480px thumbnail. |

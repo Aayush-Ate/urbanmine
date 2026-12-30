@@ -195,3 +195,83 @@ class LoginRequest(BaseModel):
     @classmethod
     def clean_email(cls, v):
         return v.strip().lower()
+
+
+PHONE_RE = re.compile(r"^\+?[0-9()\- ]{6,20}$")
+
+
+class ProfilePatch(BaseModel):
+    name: Optional[str] = Field(default=None, max_length=80)
+    phone: Optional[str] = Field(default=None, max_length=20)
+    company: Optional[str] = Field(default=None, max_length=120)
+
+    @field_validator("name")
+    @classmethod
+    def clean_name(cls, v):
+        if v is None:
+            return None
+        cleaned = v.strip()
+        if not cleaned:
+            raise ValueError("Name is required")
+        return cleaned
+
+    @field_validator("phone")
+    @classmethod
+    def clean_phone(cls, v):
+        if v is None:
+            return None
+        cleaned = v.strip()
+        if cleaned == "":
+            return ""
+        if not PHONE_RE.match(cleaned):
+            raise ValueError("Enter a valid phone number")
+        return cleaned
+
+    @field_validator("company")
+    @classmethod
+    def clean_company(cls, v):
+        return v.strip() if isinstance(v, str) else v
+
+
+class PasswordChange(BaseModel):
+    current_password: str = Field(min_length=1, max_length=128)
+    new_password: str = Field(min_length=6, max_length=128)
+
+
+class ForgotPassword(BaseModel):
+    email: str = Field(min_length=3, max_length=160)
+
+    @field_validator("email")
+    @classmethod
+    def clean_email(cls, v):
+        cleaned = v.strip().lower()
+        if not EMAIL_RE.match(cleaned):
+            raise ValueError("Enter a valid email address")
+        return cleaned
+
+
+class ResetPassword(BaseModel):
+    token: str = Field(min_length=20, max_length=200)
+    new_password: str = Field(min_length=6, max_length=128)
+
+
+class VerifyEmail(BaseModel):
+    token: str = Field(min_length=20, max_length=200)
+
+
+class AccountDelete(BaseModel):
+    password: str = Field(min_length=1, max_length=128)
+
+
+REPORT_REASONS = Literal["spam", "misleading", "unsafe", "unavailable", "other"]
+REPORT_STATUSES = Literal["open", "resolved", "dismissed"]
+
+
+class ReportCreate(BaseModel):
+    reason: REPORT_REASONS = "other"
+    message: str = Field(default="", max_length=500)
+
+
+class ReportPatch(BaseModel):
+    status: REPORT_STATUSES
+    hide_listing: bool = False

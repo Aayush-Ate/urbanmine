@@ -185,6 +185,49 @@ Tests: `tests/test_phase2.py`, new cases in `tests/test_vlm.py`,
 `tests/test_security.py`; `tests/test_analyze.py` now uses temp upload dirs so
 the sweep never touches real photos. Suite is 167 tests.
 
+## Round 6 — 30 December 2026 (accounts, email, moderation)
+
+Phase 3 added backend surfaces that did not exist before: profile editing,
+password reset, email verification, session revocation, account deletion,
+request notification emails, listing reports and admin moderation. The new
+routes were reviewed as they were written; every protection below has a test in
+`tests/test_accounts.py`.
+
+| # | Severity | Finding | Status |
+|---|---|---|---|
+| 43 | Medium | Account recovery and verification need tokens; plaintext tokens in the store would be usable from a leaked `data.json`/DB row. | **Handled** — only SHA-256 hashes are stored; tokens are single-use, expire (`PASSWORD_RESET_TTL_MIN`, `EMAIL_VERIFY_TTL_HOURS`) and are never returned in API responses. |
+| 44 | Medium | Password change or logout left old 7-day JWTs working. | **Fixed** — tokens carry a `token_version` claim; changing/resetting a password or calling `POST /api/auth/logout-all` bumps it and invalidates every earlier token. |
+| 45 | Medium | A moderation role by email alone could be taken over by registering the admin address before the real owner, because registration does not require verification. | **Handled** — `ADMIN_EMAILS` only grants admin when `email_verified` is true *and* SMTP is configured; without SMTP the env list is the explicit local gate. Default (empty list) denies everyone. |
+| 46 | Low | `POST /api/auth/register` and `/api/auth/forgot-password` could be used to enumerate which emails have accounts. | **Partially handled** — register still returns 409 (finding 16, UI reads it); forgot-password always answers `{"ok": true}` and only sends mail for known addresses. Response time still differs slightly when a user exists (the save happens only then). **Open** side channel. |
+| 47 | Low | Email actions and reports are cheap to loop: reset mails, verification resends, report rows. | **Fixed** — `EMAIL_PER_5_MIN` (default 30) per address and action, `REPORTS_PER_HOUR` (default 20) per reporter. |
+| 48 | Low | Account deletion and password change are destructive; a stray request should not do them, and deletion must not leave orphan data. | **Handled** — both require the current password for change/delete; deletion removes the user's listings, their requests, and their reports inside one locked write. |
+| 49 | Low | A dead or hostile SMTP server could hang or fail a sign-up/request, and header newlines could inject mail headers. | **Handled** — mail is sent as a background task with a timeout, `send_email` never raises, and `To`/`Subject`/`From` have newlines flattened. |
+| 50 | Low | Verification is not enforced before listing or requesting, and there is no email-change flow. | **Open** — deliberately additive so existing accounts and the current UI keep working. |
+
+**Account tokens (`app/auth.py`).** `set_email_token`, `token_matches`,
+`clear_email_token`; kinds are `verify` and `reset`. `new_email_token()` is 32
+random bytes URL-safe. Password hashing stays PBKDF2-HMAC-SHA256 (200k).
+
+**Email (`app/core/mailer.py`, `app/core/notifications.py`).** SMTP via stdlib
+`smtplib` (`SMTP_HOST`, `SMTP_PORT`, `SMTP_FROM`, optional `SMTP_USER`/
+`SMTP_PASSWORD`, `SMTP_STARTTLS`, `SMTP_SSL`). Without host/from it logs the
+recipient and subject only — never the body, which can carry a token.
+Notifications fire for a new request (to the listing owner), an accepted or
+declined request (to the buyer, with seller contact on acceptance), and account
+verification/reset. Re-sending an answered request status does not re-email.
+
+**Moderation (`backend/app/main.py`).** `POST /api/listings/{lid}/reports`
+(one open report per reporter per listing, own listing refused),
+`GET /api/admin/reports?status=...`, `PATCH /api/admin/reports/{rid}` with an
+optional `hide_listing` that sets the listing to `draft`. `ADMIN_EMAILS` is
+empty by default, so no admin exists until configured.
+
+**Not verified here:** real SMTP delivery (the tests use a fake SMTP class, so
+no mail leaves the machine), and the UI has no screens for these endpoints yet —
+they are API-only by request.
+
+Tests: `tests/test_accounts.py` (20 cases). Suite is 187 tests.
+
 ## What changed
 
 **CORS (`backend/app/main.py`).** Credentials off, methods and headers pinned to
