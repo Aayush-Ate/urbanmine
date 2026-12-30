@@ -59,6 +59,20 @@ class TestListingDelete(unittest.TestCase):
         self.assertEqual(len(left), 1)
         self.assertEqual(left[0]["image_url"], "/uploads/keep.jpg")
 
+    def test_deleting_a_listing_drops_its_requests(self):
+        listing = self._create()
+        buyer = self.client.post("/api/auth/register", json={
+            "name": "Buyer", "email": "buyer@example.com", "password": "password123",
+        }).json()
+        bheaders = {"Authorization": f"Bearer {buyer['token']}"}
+        self.client.post("/api/requests", json={"listing_id": listing["id"]}, headers=bheaders)
+        self.assertEqual(
+            self.client.delete(f"/api/listings/{listing['id']}", headers=self.headers).status_code,
+            200,
+        )
+        # no dead handshake left on the buyer's sent list
+        self.assertEqual(self.client.get("/api/requests", headers=bheaders).json(), [])
+
 
 if __name__ == "__main__":
     unittest.main()

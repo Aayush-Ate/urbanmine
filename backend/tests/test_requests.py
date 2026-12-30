@@ -95,6 +95,47 @@ class TestRequestAcceptInventory(unittest.TestCase):
         self.assertEqual(kept["status"], "active")
         self.assertEqual(kept["quantity"], 50)
 
+    def test_an_answered_request_cannot_be_flipped_back(self):
+        # accepted → declined → accepted used to deduct the same quantity twice.
+        listing = self._create_listing(quantity=100)
+        req = self._create_request(listing["id"], quantity=40)
+        self.client.patch(
+            f"/api/requests/{req['id']}", json={"status": "accepted"}, headers=self.seller_headers,
+        )
+        flipped = self.client.patch(
+            f"/api/requests/{req['id']}", json={"status": "declined"}, headers=self.seller_headers,
+        )
+        self.assertEqual(flipped.status_code, 409)
+        again = self.client.patch(
+            f"/api/requests/{req['id']}", json={"status": "accepted"}, headers=self.seller_headers,
+        )
+        self.assertEqual(again.status_code, 200)
+        self.assertEqual(self.client.get(f"/api/listings/{listing['id']}").json()["quantity"], 60)
+
+    def test_request_on_a_sold_listing_is_refused(self):
+        listing = self._create_listing(quantity=10)
+        req = self._create_request(listing["id"], quantity=10)
+        self.client.patch(
+            f"/api/requests/{req['id']}", json={"status": "accepted"}, headers=self.seller_headers,
+        )
+        r = self.client.post(
+            "/api/requests", json={"listing_id": listing["id"]}, headers=self.buyer_headers,
+        )
+        self.assertEqual(r.status_code, 400)
+
+    def test_a_pending_request_cannot_be_accepted_after_the_listing_sold(self):
+        listing = self._create_listing(quantity=100)
+        first = self._create_request(listing["id"], quantity=100)
+        second = self._create_request(listing["id"], quantity=50)
+        self.client.patch(
+            f"/api/requests/{first['id']}", json={"status": "accepted"}, headers=self.seller_headers,
+        )
+        r = self.client.patch(
+            f"/api/requests/{second['id']}", json={"status": "accepted"}, headers=self.seller_headers,
+        )
+        self.assertEqual(r.status_code, 409)
+        self.assertEqual(self.client.get(f"/api/listings/{listing['id']}").json()["status"], "sold")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -23,6 +23,66 @@ const HIT = 0.035 // how near (as a fraction of the image) counts as grabbing an
 const MIN_CALIB_FRAC = 0.06 // of the image diagonal
 const CORNER_NAMES = ['top-left', 'top-right', 'bottom-right', 'bottom-left']
 
+// Reorder 4 corners into the correct order for homography computation.
+// The homography expects corners in clockwise order: top-left, top-right, bottom-right, bottom-left.
+// Given any 4 points, we sort them by their position around the centroid.
+function reorderCorners(pts) {
+  if (!pts || pts.length !== 4) return pts
+  // Compute centroid
+  const cx = pts.reduce((sum, p) => sum + p.x, 0) / 4
+  const cy = pts.reduce((sum, p) => sum + p.y, 0) / 4
+  // Determine position of each point relative to centroid
+  // and sort to get clockwise order starting from top-left
+  const points = [...pts]
+  const getQuadrant = (p) => {
+    if (p.x < cx && p.y < cy) return 0 // top-left
+    if (p.x >= cx && p.y < cy) return 1 // top-right
+    if (p.x >= cx && p.y >= cy) return 2 // bottom-right
+    return 3 // bottom-left
+  }
+  const quadrantMap = points.map(p => getQuadrant(p))
+  // Sort by quadrant first, then by distance from centroid within quadrant
+  const indexed = points.map((p, i) => ({ p, q: quadrantMap[i], o: i }))
+  indexed.sort((a, b) => {
+    if (a.q !== b.q) return a.q - b.q
+    const da = Math.hypot(a.p.x - cx, a.p.y - cy)
+    const db = Math.hypot(b.p.x - cx, b.p.y - cy)
+    return da - db
+  })
+  return indexed.map(({ p }) => p)
+}
+
+// New: reorder 4 circle points into clockwise order for homography computation.
+// Given any 4 points on a circle, sort them clockwise starting from top-left.
+function reorderCirclePoints(pts) {
+  if (!pts || pts.length !== 4) return pts
+  // Compute centroid
+  const cx = pts.reduce((sum, p) => sum + p.x, 0) / 4
+  const cy = pts.reduce((sum, p) => sum + p.y, 0) / 4
+  // Compute angle from centroid for each point
+  const getAngle = (p) => Math.atan2(p.y - cy, p.x - cx)
+  // Sort by angle to get clockwise order starting from top-left (angle -PI/2)
+  const indexed = pts.map((p, i) => ({ p, a: getAngle(p), i }))
+  indexed.sort((a, b) => {
+    // Normalize angles to be relative to centroid for proper sorting
+    const norm = (a) => {
+      let ang = a.a
+      if (ang < -Math.PI) ang += 2 * Math.PI
+      if (ang >= Math.PI) ang -= 2 * Math.PI
+      return ang
+    }
+    const na = norm(a)
+    const nb = norm(b)
+    // Sort clockwise: angles from PI/2 through 5PI/2 (starting from top-left)
+    // We want top-left first (angle around -PI/2 or 3PI/2), then top-right, bottom-right, bottom-left
+    const startAngle = Math.atan2(-1, 0) // -PI/2 = top-left direction
+    const offsetA = (norm(a) - startAngle + 2 * Math.PI) % (2 * Math.PI)
+    const offsetB = (norm(b) - startAngle + 2 * Math.PI) % (2 * Math.PI)
+    return offsetA - offsetB
+  })
+  return indexed.map(({ p }) => p)
+}
+
 export default function MeasureModal({ src, material, mode, calib, onCalib, initial, onApply, onClose }) {
   const imgRef = useRef(null)
   const [step, setStep] = useState(calib ? 'length' : 'calibrate')
@@ -35,6 +95,12 @@ export default function MeasureModal({ src, material, mode, calib, onCalib, init
   const [rectId, setRectId] = useState(calib?.method === 'plane' ? (calib.refId || 'a4') : 'a4')
   const [customW, setCustomW] = useState('')
   const [customH, setCustomH] = useState('')
+  // circle calibration: { circlePx, circleMm }
+  const [circleRef, setCircleRef] = useState(calib?.method === 'circle' ? calib : null)
+  // circle measurement: tapped points on/around the circle
+  const [circlePoints, setCirclePoints] = useState([])
+  // circle calibration inputs
+  const [circleDiameter, setCircleDiameter] = useState('')
   // flat calibration inputs
   const [refId, setRefId] = useState('')
   const [customLength, setCustomLength] = useState('')
@@ -88,7 +154,9 @@ export default function MeasureModal({ src, material, mode, calib, onCalib, init
   // been calibrated); plane mode once the four corners form a real surface.
   const scaleReady = method === 'plane'
     ? Boolean(planeH)
-    : Boolean(flatRefMm > 0 || mmPerPx > 0)
+    : method === 'circle'
+      ? Boolean(circleRef && circleRef.circleMm > 0 && circlePoints.length >= 4)
+      : Boolean(flatRefMm > 0 || mmPerPx > 0)
 
   // Pixel distance in the original photo, not on screen, so the scale holds at
   // any zoom or window size.
@@ -102,6 +170,7 @@ export default function MeasureModal({ src, material, mode, calib, onCalib, init
   const mmOf = (line) => {
     if (!line) return 0
     if (method === 'plane') return planeH ? Math.round(planeMm(planeH, line.a, line.b)) : 0
+    if (method === 'circle') return circleH ? Math.round(planeMm(circleH, line.a, line.b)) : 0
     return mmPerPx > 0 ? Math.round(measureOf(line.a, line.b) * mmPerPx) : 0
   }
   // Width is measured across the length, not along the drag, so a slanted line
@@ -112,6 +181,10 @@ export default function MeasureModal({ src, material, mode, calib, onCalib, init
     if (method === 'plane') {
       if (!planeH || !lenLine) return planeH ? Math.round(planeMm(planeH, widLine.a, widLine.b)) : 0
       return Math.round(planePerpendicularMm(planeH, lenLine, widLine))
+    }
+    if (method === 'circle') {
+      if (!circleH || !lenLine) return circleH ? Math.round(planeMm(circleH, widLine.a, widLine.b)) : 0
+      return Math.round(planePerpendicularMm(circleH, lenLine, widLine))
     }
     const img = imgRef.current
     if (!img || img.naturalWidth === 0 || mmPerPx <= 0) return 0
@@ -141,6 +214,7 @@ export default function MeasureModal({ src, material, mode, calib, onCalib, init
     if (lengthLine) ends.push({ id: 'length-a', p: lengthLine.a }, { id: 'length-b', p: lengthLine.b })
     if (widthLine) ends.push({ id: 'width-a', p: widthLine.a }, { id: 'width-b', p: widthLine.b })
     if (method === 'plane') corners.forEach((c, i) => ends.push({ id: `corner-${i}`, p: c }))
+    if (method === 'circle') circlePoints.forEach((c, i) => ends.push({ id: `circle-${i}`, p: c }))
     if (pending.length === 1) ends.push({ id: 'pending', p: pending[0] })
     let hit = null
     let best = HIT
@@ -208,12 +282,43 @@ export default function MeasureModal({ src, material, mode, calib, onCalib, init
       }
       const next = [...corners, p]
       setCorners(next)
-      setCalibErr('')
       if (next.length === 4) {
+        // Reorder corners for homography computation
+        const ordered = reorderCorners(next)
+        // Update corners in the reordered state
+        setCorners(ordered)
         // The copy is for people whose photo has nothing rectangular in it —
         // better to say so than to hand them a wrong number.
-        if (commitPlane(next)) setStep('length')
+        if (commitPlane(ordered)) setStep('length')
       }
+      setCalibErr('')
+      return
+    }
+
+    if (step === 'calibrate' && method === 'circle') {
+      if (!circleRef || !circleRef.circleMm > 0) {
+        setCalibErr('Enter the real diameter of the circle object.')
+        return
+      }
+      if (circlePoints.length >= 4) {
+        setCalibErr('Four circle points are placed. Drag one to fix it, or tap Retake circle points.')
+        return
+      }
+      const next = [...circlePoints, p]
+      setCirclePoints(next)
+      if (next.length === 4) {
+        // Reorder circle points for homography computation
+        const ordered = reorderCirclePoints(next)
+        setCirclePoints(ordered)
+        // Compute homography from the circle points using the known diameter
+        const H = circleH
+        if (H) {
+          setLength(Math.round(planeMm(H, { x: 0, y: 0 }, { x: 1, y: 0 })))
+          setWidth(Math.round(planePerpendicularMm(H, { a: { x: 0, y: 0 }, b: { x: 1, y: 0 } })))
+          setStep('length')
+        }
+      }
+      setCalibErr('')
       return
     }
 
@@ -285,6 +390,11 @@ export default function MeasureModal({ src, material, mode, calib, onCalib, init
       setCalibErr('')
       return
     }
+    if (method === 'circle' && step === 'calibrate' && circlePoints.length) {
+      setCirclePoints(circlePoints.slice(0, -1))
+      setCalibErr('')
+      return
+    }
     if (pending.length) { setPending([]); return }
     if (step === 'width') { setWidth(null); setWidthLine(null); setStep('length'); return }
     if (step === 'done') {
@@ -332,15 +442,22 @@ export default function MeasureModal({ src, material, mode, calib, onCalib, init
         if (corners.length < 4) return `Corner ${corners.length + 1} of 4 — next is the ${CORNER_NAMES[corners.length]}.`
         return 'Drag a corner until the outline sits on the rectangle.'
       }
+      if (method === 'circle') {
+        if (!circleRef) return 'Enter the real diameter of the circle object.'
+        if (!circleDiameter) return `Place 4 points around the ${circleDiameter}mm circle object.`
+        if (circlePoints.length === 0) return `Tap the first point on/around the circle.`
+        if (circlePoints.length < 4) return `Circle point ${circlePoints.length + 1} of 4 — next is anywhere on/around the circle.`
+        return 'Drag a circle point to fix its position, or tap Retake circle points.'
+      }
       if (!refId) return 'Choose the known length you measured in the photo.'
       return scaleReady
         ? `Tap the two ends of the ${flatRefLabel.toLowerCase()} in the photo.`
         : 'Type the real length of the reference object first.'
     }
-    if (step === 'length') return `Tap the two ends of the ${material.toLowerCase()}${method === 'plane' ? ' on the same surface as the rectangle' : ''}, then drag an end to fine-tune.`
+    if (step === 'length') return `Tap the two ends of the ${material.toLowerCase()}${method === 'plane' ? ' on the same surface as the rectangle' : method === 'circle' ? ' using the circle reference' : ''}, then drag an end to fine-tune.`
     if (step === 'width') return 'Now tap across the width.'
     return 'Size measured. Drag an end to adjust, or tap Undo to redo a line.'
-  }, [step, method, material, scaleReady, refId, flatRefLabel, rect, corners])
+  }, [step, method, material, scaleReady, refId, flatRefLabel, rect, circleRef, circleDiameter, circlePoints])
 
   const line = (l, dashed) => l && (
     <line x1={l.a.x} y1={l.a.y} x2={l.b.x} y2={l.b.y} stroke="#ffd400" strokeWidth="1.6"

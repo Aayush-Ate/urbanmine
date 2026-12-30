@@ -8,7 +8,9 @@ order that fixes it, and that two callers actually get separate buckets.
 No image is needed: the limit is checked before the body is read, so a
 text/plain upload is enough to reach the interesting branch.
 """
+import os
 import unittest
+from unittest import mock
 
 from fastapi.testclient import TestClient
 
@@ -24,6 +26,21 @@ class _Req:
 
 
 class TestClientIp(unittest.TestCase):
+    # Header trust is opt-in (see the WHY in ratelimit.py). These cases are
+    # about a proxy we control, so they turn it on.
+    def setUp(self):
+        patcher = mock.patch.dict(os.environ, {"TRUST_PROXY_HEADERS": "1"})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_headers_are_ignored_without_a_trusted_proxy(self):
+        # A direct caller can type any address. Before the fix, rotating this
+        # header gave a fresh rate-limit bucket on every request.
+        with mock.patch.dict(os.environ, {"TRUST_PROXY_HEADERS": ""}):
+            ip = client_ip(_Req({"cf-connecting-ip": "203.0.113.7",
+                                 "x-forwarded-for": "198.51.100.9"}, "127.0.0.1"))
+        self.assertEqual(ip, "127.0.0.1")
+
     def test_cloudflare_header_wins(self):
         ip = client_ip(_Req({"cf-connecting-ip": "203.0.113.7",
                              "x-forwarded-for": "10.0.0.1, 10.0.0.2"}, "172.16.0.1"))
@@ -46,6 +63,11 @@ class TestAnalyzeLimitPerCaller(unittest.TestCase):
         from app import main
         self.main = main
         self.http = TestClient(main.app)
+        # This class describes the deployed shape: a proxy we control sets the
+        # address header, so header trust is on.
+        patcher = mock.patch.dict(os.environ, {"TRUST_PROXY_HEADERS": "1"})
+        patcher.start()
+        self.addCleanup(patcher.stop)
         self.real_limit = main.ANALYZE_LIMIT
         main.ANALYZE_LIMIT = SlidingWindow(limit=1, window_s=60)
 

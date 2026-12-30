@@ -5,7 +5,9 @@ with a per-user random salt; tokens are HS256 JWTs signed via PyJWT.
 """
 import hashlib
 import hmac
+import logging
 import os
+import secrets
 from datetime import datetime, timedelta, timezone
 from typing import Optional
 
@@ -18,13 +20,29 @@ from app.storage.store import load_db
 PBKDF2_ITERATIONS = 200_000
 TOKEN_TTL_DAYS = 7
 JWT_ALG = "HS256"
-_DEV_FALLBACK_SECRET = "urbanmine-dev-secret-change-in-production-32plus-bytes"
 
 _bearer = HTTPBearer(auto_error=False)
 
+# WHY no fixed fallback key: a constant in the source is a public key. Anyone
+# who reads the repo could sign a token for any user id and take the account
+# over. Without JWT_SECRET we mint a random key per process instead: sessions
+# do not survive a restart, which is a loud reason to set the variable, and no
+# attacker can guess the key.
+_RUNTIME_SECRET: Optional[str] = None
+
 
 def _jwt_secret() -> str:
-    return (os.getenv("JWT_SECRET") or "").strip() or _DEV_FALLBACK_SECRET
+    configured = (os.getenv("JWT_SECRET") or "").strip()
+    if configured:
+        return configured
+    global _RUNTIME_SECRET
+    if _RUNTIME_SECRET is None:
+        _RUNTIME_SECRET = secrets.token_urlsafe(48)
+        logging.getLogger(__name__).warning(
+            "JWT_SECRET is not set: signing with a random key, so every login "
+            "dies on restart. Set JWT_SECRET before deploying."
+        )
+    return _RUNTIME_SECRET
 
 
 def hash_password(password: str) -> str:
@@ -45,6 +63,21 @@ def verify_password(password: str, stored: str) -> bool:
         return False
     actual = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, iters)
     return hmac.compare_digest(actual, expected)
+
+
+# An unknown email must take as long to reject as a wrong password, or the
+# response time tells an attacker which addresses have accounts. This is a
+# PBKDF2 hash of a throwaway string and is never accepted for a real user.
+_DUMMY_HASH = (
+    "pbkdf2_sha256$200000$87f11353f87c8feeb062e226afc9661c$"
+    "e10265f601aae6f508b04b99e577de2ce7a2ba050e27cec9e60972cce3ea39ec"
+)
+
+
+def login_matches(password: str, user: Optional[dict]) -> bool:
+    stored = (user or {}).get("password_hash") or _DUMMY_HASH
+    matched = verify_password(password, stored)
+    return user is not None and matched
 
 
 def create_access_token(user: dict) -> str:

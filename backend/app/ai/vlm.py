@@ -6,13 +6,13 @@ judges condition, and says whether the frame is a site at all — the counting a
 condition questions the local passes cannot answer.
 
 Set VLM_API_KEY (or GEMINI_API_KEY) to turn it on. Without a key, `configured()`
-is False and `detect_materials` never calls this module, so a fresh clone still
-runs with zero keys on the local models. `AI_PROVIDER=local` forces the local
-path even when a key exists; `VLM_MODEL` overrides the model id.
+is False and `detect_materials` raises `AnalysisUnavailable`, which the route
+turns into a 503. `AI_PROVIDER=local` disables the hosted path even when a key
+exists; `VLM_MODEL` overrides the model id.
 
 Everything here is stdlib plus Pillow: no new dependency for a provider that may
-not be used. Failures return None, and the caller falls back to the local stack,
-because a network blip should never mean "no materials found".
+not be used. Failures return None and `last_error` explains why; the caller turns
+that into a 503 rather than pretending the site is empty.
 """
 import base64
 import io
@@ -272,10 +272,10 @@ def _shape(answer):
 
 
 def vlm_detect(raw):
-    """Photo bytes in, the same shape the local pipeline returns — or None.
+    """Photo bytes in, the same shape the local pipeline returned — or None.
 
-    None means "no key, no answer, or a bad answer": the caller then runs the
-    local models, so the feature degrades instead of failing.
+    None means "no key, no answer, or a bad answer": `last_error` says which,
+    and vision.py turns that into an AnalysisUnavailable (503).
     """
     global last_error
     last_error = ""

@@ -3,6 +3,7 @@
 
 import io
 import os
+import re
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -21,7 +22,7 @@ from fastapi.responses import FileResponse, JSONResponse
 
 from app.ai.vision import AnalysisUnavailable, _last_debug, detect_materials, provider_name
 from app.auth import (
-    create_access_token, get_current_user, hash_password, public_user, verify_password,
+    create_access_token, get_current_user, hash_password, login_matches, public_user,
 )
 from app.core.catalog import MATERIAL_META
 from app.core.ratelimit import SlidingWindow, client_ip
@@ -41,10 +42,28 @@ app = FastAPI(title="UrbanMine API")
 # already shrunk. Nothing larger is read off the socket.
 MAX_UPLOAD_BYTES = int(float(os.getenv("MAX_UPLOAD_MB", "25")) * 1024 * 1024)
 ALLOWED_IMAGE_TYPES = {"image/jpeg", "image/jpg", "image/png", "image/webp"}
+# The only names this server writes into UPLOAD_DIR (photos and thumbnails).
+UPLOAD_FID = re.compile(r"[A-Za-z0-9]{1,40}\.jpg")
+
+# A 25MB upload can be a tiny file with enormous dimensions; decoding it would
+# allocate hundreds of MB. Anything above 50 megapixels is refused before PIL
+# decodes the pixels.
+MAX_IMAGE_PIXELS = 50_000_000
 
 # One browser must not be able to queue twenty analyses. Per instance and in
 # memory: enough for a demo, not a defence against a distributed attack.
 ANALYZE_LIMIT = SlidingWindow(limit=int(os.getenv("ANALYZE_PER_MINUTE", "20")), window_s=60)
+
+# Login was unlimited, so a script could try passwords as fast as the socket
+# allowed. Ten tries per address and account in five minutes is slow enough to
+# make guessing pointless and fast enough that a person who mistyped is fine.
+LOGIN_LIMIT = SlidingWindow(limit=int(os.getenv("LOGIN_PER_5_MIN", "10")), window_s=300)
+
+# Sign-up costs one PBKDF2 hash and appends a user; unlimited, it is a cheap
+# way to burn CPU and fill the users list. Two hundred per address in five
+# minutes still stops a loop while leaving shared/NAT addresses and test
+# suites well under the cap.
+REGISTER_LIMIT = SlidingWindow(limit=int(os.getenv("REGISTER_PER_5_MIN", "200")), window_s=300)
 
 # In production the browser calls /api on its own origin (Vercel rewrites it to
 # this service), so "*" is only needed for a tunnel or a phone on the LAN.
@@ -87,7 +106,10 @@ def root():
 
 
 @app.post("/api/auth/register")
-def register(payload: RegisterRequest):
+def register(payload: RegisterRequest, request: Request):
+    if not REGISTER_LIMIT.allow(client_ip(request)):
+        raise HTTPException(status_code=429,
+                            detail="Too many sign-ups from this address. Wait five minutes, then try again.")
     db = load_db()
     if any(u.get("email", "").lower() == payload.email for u in db["users"]):
         raise HTTPException(status_code=409, detail="An account with this email already exists")
@@ -105,10 +127,15 @@ def register(payload: RegisterRequest):
 
 
 @app.post("/api/auth/login")
-def login(payload: LoginRequest):
+def login(payload: LoginRequest, request: Request):
+    # keyed on address AND email: one attacker cannot lock out every account by
+    # spraying from one IP, and one account cannot be hammered from many tries.
+    if not LOGIN_LIMIT.allow(f"{client_ip(request)}:{payload.email}"):
+        raise HTTPException(status_code=429,
+                            detail="Too many login attempts. Wait five minutes, then try again.")
     db = load_db()
     user = next((u for u in db["users"] if u.get("email", "").lower() == payload.email), None)
-    if not user or not verify_password(payload.password, user.get("password_hash", "")):
+    if not login_matches(payload.password, user):
         raise HTTPException(status_code=401, detail="Invalid email or password")
     return {"token": create_access_token(user), "user": public_user(user)}
 
@@ -133,6 +160,15 @@ def health():
     }
 
 
+def _analysis_rejected(error):
+    # Shape /api/analyze returns when a photo cannot be read at all. The UI
+    # reads `error`, and the test suite pins this contract.
+    return {"detections": [], "model": "rejected", "non_construction": [],
+            "is_construction_site": True,
+            "verification": {"checked": 0, "rejected": 0, "kept": 0},
+            "error": error}
+
+
 @app.post("/api/analyze")
 async def analyze(request: Request,
                   file: UploadFile = File(...),
@@ -143,8 +179,9 @@ async def analyze(request: Request,
                   address: str = Form(""),
                   debug: bool = Form(False)):
     # This is the one route that can cost money and minutes, so it is limited.
-    # Behind Vercel/Cloudflare the socket peer is the proxy, so the key comes
-    # from the forwarded address instead — otherwise every user shares a bucket.
+    # Behind a proxy we trust (TRUST_PROXY_HEADERS=1) the socket peer is the
+    # proxy, so the key comes from the address header instead — otherwise every
+    # user shares one bucket.
     client = client_ip(request)
     if not ANALYZE_LIMIT.allow(client):
         raise HTTPException(status_code=429,
@@ -154,18 +191,12 @@ async def analyze(request: Request,
     # an enormous upload never lands in memory.
     declared = (file.content_type or "").split(";")[0].strip().lower()
     if declared not in ALLOWED_IMAGE_TYPES:
-        return {"detections": [], "model": "rejected", "non_construction": [],
-                "is_construction_site": True,
-                "verification": {"checked": 0, "rejected": 0, "kept": 0},
-                "error": "Use a JPG, PNG or WebP photo."}
+        return _analysis_rejected("Use a JPG, PNG or WebP photo.")
 
     # photo comes in here, we save it, run AI, return what materials we found
     raw = await file.read(MAX_UPLOAD_BYTES + 1)
     if len(raw) > MAX_UPLOAD_BYTES:
-        return {"detections": [], "model": "rejected", "non_construction": [],
-                "is_construction_site": True,
-                "verification": {"checked": 0, "rejected": 0, "kept": 0},
-                "error": f"Photo too large ({MAX_UPLOAD_BYTES // (1024 * 1024)}MB max)."}
+        return _analysis_rejected(f"Photo too large ({MAX_UPLOAD_BYTES // (1024 * 1024)}MB max).")
 
     # PIL is Python Imaging Library
     # it opens images and checks if they are real images
@@ -173,12 +204,17 @@ async def analyze(request: Request,
     # and not some random file renamed to .jpg
     try:
         from PIL import Image as _PIL
-        _PIL.open(io.BytesIO(raw)).verify()
+        with _PIL.open(io.BytesIO(raw)) as probe:
+            width, height = probe.size
+            # a tiny file can still declare giant dimensions; refuse before
+            # verify() or photo_jpeg() decodes the pixels into memory
+            if width * height > MAX_IMAGE_PIXELS:
+                return _analysis_rejected(
+                    f"Photo is too large in pixels ({MAX_IMAGE_PIXELS // 1_000_000}MP max)."
+                )
+            probe.verify()
     except Exception:
-        return {"detections": [], "model": "rejected", "non_construction": [],
-                "is_construction_site": True,
-                "verification": {"checked": 0, "rejected": 0, "kept": 0},
-                "error": "Not a valid image. Use JPG or PNG."}
+        return _analysis_rejected("Not a valid image. Use JPG or PNG.")
 
     # one bounded JPEG, always .jpg. the browser already shrinks, but a direct
     # API call can send a 25MB photo, and that is what would get stored.
@@ -366,6 +402,9 @@ def delete_listing(lid: str, user: dict = Depends(get_current_user)):
         raise HTTPException(status_code=403, detail="Only the listing owner can delete it")
 
     db["listings"] = [l for l in db["listings"] if l["id"] != lid]
+    # a request for a listing that is gone can never be accepted; drop it so
+    # the buyer's sent list does not keep a dead handshake
+    db["requests"] = [r for r in db["requests"] if r.get("listing_id") != lid]
 
     # two listings can point at the same photo, so only drop a file nothing else uses
     for key in ("image_url", "thumb_url"):
@@ -411,6 +450,8 @@ def create_request(r: BuyerRequest, user: dict = Depends(get_current_user)):
     listing = next((l for l in db["listings"] if l["id"] == r.listing_id), None)
     if not listing:
         raise HTTPException(status_code=404, detail="listing not found")
+    if listing.get("status", "active") != "active":
+        raise HTTPException(status_code=400, detail="This listing is no longer available")
     if listing.get("owner_id") == user["id"]:
         raise HTTPException(status_code=400, detail="You cannot request your own listing")
 
@@ -474,9 +515,17 @@ def patch_request(rid: str, p: RequestPatch, user: dict = Depends(get_current_us
             if not listing or listing.get("owner_id") != user["id"]:
                 raise HTTPException(status_code=403, detail="Only the listing owner can respond to this request")
             prev_status = r.get("status")
-            r["status"] = p.status
-            if prev_status != "accepted" and p.status == "accepted":
+            # Accepted or declined is final. Flipping accepted → declined →
+            # accepted re-ran the stock deduction on the same request and
+            # silently lost inventory twice.
+            if prev_status != "pending" and p.status != prev_status:
+                raise HTTPException(status_code=409, detail="This request was already answered")
+            if prev_status == "pending" and p.status == "accepted":
+                if listing.get("status", "active") != "active":
+                    raise HTTPException(status_code=409,
+                                        detail="This listing is no longer available")
                 _apply_request_acceptance(db, r)
+            r["status"] = p.status
             save_db(db)
             return {**r, "direction": "incoming"}
     raise HTTPException(status_code=404, detail="request not found")
@@ -492,8 +541,9 @@ def materials():
 # disk first (fast, warm instance), then postgres (survives a cold start).
 @app.get("/uploads/{fid}")
 def upload(fid: str):
-    # fid is a plain filename. anything with a slash is not ours.
-    if "/" in fid or "\\" in fid or fid.startswith("."):
+    # Only files this server wrote: an upload id and .jpg. Before this, any
+    # file in UPLOAD_DIR (a stray .txt, a dotfile) was served by name.
+    if not UPLOAD_FID.fullmatch(fid):
         raise HTTPException(status_code=404, detail="image not found")
 
     # a random fid never changes content, so the browser can keep it for good

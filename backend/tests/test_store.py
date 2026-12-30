@@ -33,6 +33,14 @@ class TestStore(unittest.TestCase):
         # no starter listings: the marketplace only shows what users add
         self.assertEqual(store.load_db()["listings"], [])
 
+    def test_save_writes_atomically_and_leaves_no_temp_file(self):
+        # a crash mid-write used to truncate data.json, which load_db() then
+        # read as an empty database; the write now lands via os.replace
+        store.save_db({"listings": [{"id": "a"}], "requests": [], "users": []})
+        names = [p.name for p in Path(self.tmp.name).iterdir()]
+        self.assertEqual(names, ["data.json"])
+        self.assertEqual(store.load_db()["listings"], [{"id": "a"}])
+
 
 if __name__ == "__main__":
     unittest.main()

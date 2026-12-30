@@ -11,3 +11,10 @@ services:
         sync: false
       - key: UPLOAD_DIR
         value: /tmp/uploads
+      # set a long random string, or every token dies on the next restart
+      - key: JWT_SECRET
+        sync: false
+      # Render's proxy sets X-Forwarded-For, so the app may read it. Never set
+      # this on a port reachable without a proxy: the header is client input.
+      - key: TRUST_PROXY_HEADERS
+        value: "1"

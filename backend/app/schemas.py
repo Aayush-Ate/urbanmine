@@ -13,6 +13,8 @@ from typing import Literal, Optional
 
 from pydantic import BaseModel, Field, field_validator
 
+from app.core.catalog import MATERIAL_META
+
 CONDITIONS = Literal["Excellent", "Good", "Fair", "Poor"]
 LISTING_STATUS = Literal["active", "sold", "draft"]
 REQUEST_STATUS = Literal["pending", "accepted", "declined"]
@@ -23,6 +25,12 @@ UPLOAD_URL = re.compile(r"^/uploads/[A-Za-z0-9]{1,40}\.jpg$")
 
 MAX_QUANTITY = 10_000_000
 MAX_PRICE = 10_000_000
+
+_KNOWN_MATERIALS = {name.lower(): name for name in MATERIAL_META}
+
+
+def _canonical_material(value):
+    return _KNOWN_MATERIALS.get((value or "").strip().lower())
 
 
 def _upload_url(value):
@@ -56,6 +64,16 @@ class ListingConfirm(BaseModel):
     # measured size in millimetres (weight in kg, count in pieces) plus a label
     dimensions: Optional[dict] = None
     dimensions_label: Optional[str] = Field(default=None, max_length=120)
+
+    @field_validator("material")
+    @classmethod
+    def material_is_known(cls, v):
+        # A material outside the catalog has no unit or price; main.py used to
+        # fall back to "pcs / ₹100" and store whatever string was sent.
+        canonical = _canonical_material(v)
+        if canonical is None:
+            raise ValueError("Unknown material")
+        return canonical
 
     @field_validator("image_url", "thumb_url")
     @classmethod
@@ -97,6 +115,14 @@ class MatchRequest(BaseModel):
     lng: float = Field(ge=-180, le=180)
     condition: Optional[CONDITIONS] = None
     max_distance_km: float = Field(default=50, gt=0, le=20_000)
+
+    @field_validator("material")
+    @classmethod
+    def material_is_known(cls, v):
+        canonical = _canonical_material(v)
+        if canonical is None:
+            raise ValueError("Unknown material")
+        return canonical
 
 
 class BuyerRequest(BaseModel):

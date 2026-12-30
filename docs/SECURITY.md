@@ -27,10 +27,91 @@ independent audit before real users put real money through it.
 | 6 | Medium | Request validation was loose: negative quantity, negative price, latitude 500, any string as a condition, any string as a request status. | **Fixed** |
 | 7 | Low | `bbox` could be inverted or outside the frame; the browser crops listing photos with those numbers, so the wrong object was shown. | **Fixed** |
 | 8 | Low | An oversized/invalid upload returned 200 with an `error` field rather than 4xx. | **Kept** — the UI reads the field, and the test suite pins the shape; changing it would break the client contract for no security gain. |
-| 9 | High | `DELETE /api/listings/{id}` and `PATCH` on listings and requests have **no authentication**. Anyone who can reach the URL can delete inventory. | **Open, accepted for the demo** |
+| 9 | High | `DELETE /api/listings/{id}` and `PATCH` on listings and requests have **no authentication**. Anyone who can reach the URL can delete inventory. | **Fixed** — JWT auth and owner checks shipped 6 Dec 2026; verified in Round 2 |
 | 10 | Medium | Third-party scripts load without integrity hashes: Cesium from jsDelivr, fonts from Google Fonts. A compromised CDN could run code in the page. | **Open — CSP written report-only, not yet deployed; SRI still missing** |
 | 11 | Low | `?debug=1` on analyze returns internal detection state. No secrets, but it is an unbounded surface. | **Open** |
 | 12 | Info | Dependency ranges are `>=`, not pinned, so builds pick up new releases unreviewed. | **Open** |
+
+## Round 2 — 14 December 2026 (local pentest)
+
+Auth had shipped since the November pass, so this round attacked it. Every test
+ran against `localhost` with a throwaway `data.json` and `UPLOAD_DIR`. No
+request went to a deployed instance.
+
+| # | Severity | Finding | Status |
+|---|---|---|---|
+| 13 | Critical | `JWT_SECRET` unset meant every token was signed with a constant published in `auth.py`. A forged token opened any account and deleted another user's listing (200 on `/api/auth/me` and `DELETE`). | **Fixed** |
+| 14 | High | `/api/auth/login` had no limit. 60 wrong passwords in a row, all 401, no lockout. | **Fixed** |
+| 15 | High | The analyze limit was keyed on `CF-Connecting-IP` / `X-Forwarded-For`, which the caller writes. 25 analyses with a new header each time: 25 x 200, zero 429. uvicorn also rewrote the peer from `X-Forwarded-For` on localhost, so the socket fallback was forgeable too. | **Fixed** |
+| 16 | Low | `POST /api/auth/register` returns 409 for an existing email, so an attacker can learn which addresses have accounts. | **Open** — the UI shows that message; a generic reply is a product decision |
+| 17 | Low | Password minimum is 6 characters, and there is no reset flow and no token revocation (7-day tokens). | **Open** |
+
+Verified as already correct: a token signed `alg=none` is rejected, writes
+without a token return 401, and PATCH/DELETE on another user's listing returns
+403 (no IDOR).
+
+**Secret (`app/auth.py`).** The constant fallback is gone. Without `JWT_SECRET`
+the process mints a random key and logs a warning, so tokens die on restart — a
+loud reason to set the variable and no way to guess the key. `render.yaml` now
+declares `JWT_SECRET` (`sync: false`, set it in the dashboard).
+
+**Login limit (`app/main.py`).** `LOGIN_PER_5_MIN` (default 10) per address
+**and** account. Another account from the same address is not affected.
+
+**Address trust (`app/core/ratelimit.py`, `Dockerfile`).** Header trust is
+opt-in via `TRUST_PROXY_HEADERS=1`; with it unset the limiter keys on the socket
+peer only. Both Dockerfiles now start uvicorn with `--no-proxy-headers`, so the
+peer cannot be rewritten from the header either. `render.yaml` sets
+`TRUST_PROXY_HEADERS=1` because Render overwrites the header at its edge. Do not
+set it on a port that is reachable without a proxy.
+
+Tests: `backend/tests/test_hardening.py`, plus the header-trust cases in
+`tests/test_proxy_ip.py`.
+
+## Round 3 — 30 December 2026 (backend pass)
+
+A pass over the routes, request state and storage. Every test ran against the
+in-process app with a throwaway `data.json`; nothing touched the deployed
+instance.
+
+| # | Severity | Finding | Status |
+|---|---|---|---|
+| 18 | High | `PATCH /api/requests/{id}` let a seller flip a request accepted → declined → accepted. Each flip to accepted ran the stock deduction again: 100 units, 40 requested, ended at 20. | **Fixed** |
+| 19 | Medium | `POST /api/requests` allowed requests against sold or draft listings, and a pending request could be accepted after another request had already sold the listing. | **Fixed** |
+| 20 | Medium | `ListingConfirm.material` accepted any string; an unknown name was stored with the `pcs / ₹100` fallback and polluted the marketplace. | **Fixed** |
+| 21 | Medium | A small compressed image could declare enormous dimensions. The 25MB body cap let it reach PIL, where decoding would allocate hundreds of MB. | **Fixed** |
+| 22 | Low | `GET /uploads/{fid}` served any file in `UPLOAD_DIR` whose name had no slash and no leading dot — a stray `.txt` or dotfile was readable. | **Fixed** |
+| 23 | Low | `POST /api/auth/register` had no limit; each call costs a PBKDF2 hash and adds a user. | **Fixed** |
+| 24 | Low | Login returned immediately for an unknown email (no PBKDF2) and after ~100ms for a wrong password, revealing which addresses have accounts. | **Fixed** |
+| 25 | Low | JSON-mode `save_db()` wrote `data.json` in place; a crash mid-write left a truncated file that `load_db()` read as empty, so the next save erased everything. | **Fixed** |
+| 26 | Low | Deleting a listing left its requests behind: the buyer kept a dead outgoing request the seller could no longer open. | **Fixed** |
+
+**Request state (`app/main.py`).** Accepted or declined is final: a PATCH with a
+different status returns 409, re-sending the same status stays 200 and leaves
+inventory untouched. Accepting a pending request on a listing that is no longer
+active returns 409; creating a request on a sold or draft listing returns 400.
+Deleting a listing removes its requests.
+
+**Materials (`app/schemas.py`).** Listing creation and match requests accept only
+catalog names from `MATERIAL_META`, matched case-insensitively and stored in
+canonical spelling (`bricks` → `Bricks`).
+
+**Images (`app/main.py`, `app/storage/store.py`).** `MAX_IMAGE_PIXELS` is 50 MP;
+the dimensions are checked from the header before `verify()` decodes the pixels.
+`/uploads/{fid}` matches `[A-Za-z0-9]{1,40}\.jpg` only. `save_db()` writes a temp
+file next to `data.json` and swaps it in with `os.replace()`.
+
+**Auth (`app/main.py`, `app/auth.py`).** `REGISTER_PER_5_MIN` (default 200) per
+address; `login_matches()` hashes against a fixed dummy hash when the email is
+unknown so the 401 timing matches a wrong password.
+
+Tests: the new cases are in `tests/test_requests.py`, `tests/test_security.py`,
+`tests/test_store.py`, `tests/test_listing_delete.py`, `tests/test_hardening.py`.
+
+Deployment note: the limiter reads `CF-Connecting-IP` / `X-Forwarded-For` only
+with `TRUST_PROXY_HEADERS=1`. `render.yaml` sets it. Set the same variable on the
+Vercel backend project (its edge overwrites `X-Forwarded-For`); otherwise the
+limiter keys on the proxy's socket peer and every visitor shares one bucket.
 
 ## What changed
 

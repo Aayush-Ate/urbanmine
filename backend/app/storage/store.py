@@ -11,6 +11,7 @@ launch, split listings and requests into proper tables and update rows by id.
 """
 import json
 import os
+import uuid
 from pathlib import Path
 
 # this file moved to app/storage/, so the backend folder is two levels up.
@@ -91,7 +92,12 @@ def save_db(db):
             )
         return
 
-    DATA_FILE.write_text(json.dumps(db, indent=2))
+    # WHY write-then-rename: writing data.json in place left a truncated file if
+    # the process died mid-write, and load_db() read that as an empty database,
+    # so the next save silently erased every listing and account.
+    tmp = DATA_FILE.with_name(f"{DATA_FILE.name}.{uuid.uuid4().hex}.tmp")
+    tmp.write_text(json.dumps(db, indent=2))
+    os.replace(tmp, DATA_FILE)
 
 
 def save_image(fid, raw, content_type="image/jpeg"):

@@ -71,6 +71,21 @@ class TestListingValidation(unittest.TestCase):
                              headers=self.headers)
         self.assertEqual(r.status_code, 422)
 
+    def test_unknown_material_is_refused(self):
+        # the catalog has no unit or price for this, so it used to be stored
+        # with the pcs / ₹100 fallback
+        r = self.client.post("/api/listings",
+                             json={"material": "Uranium", "quantity": 5},
+                             headers=self.headers)
+        self.assertEqual(r.status_code, 422)
+
+    def test_material_name_is_canonicalised(self):
+        r = self.client.post("/api/listings",
+                             json={"material": "bricks", "quantity": 5},
+                             headers=self.headers)
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.json()["material"], "Bricks")
+
     def test_out_of_range_coordinates_are_refused(self):
         r = self.client.post("/api/listings",
                              json={"material": "Wood", "quantity": 5,
@@ -134,6 +149,40 @@ class TestAnalyzeHardening(unittest.TestCase):
             )
         self.assertEqual(first.status_code, 200)
         self.assertEqual(second.status_code, 429)
+
+    @mock.patch("app.main.detect_materials")
+    def test_huge_pixel_count_is_rejected_before_decoding(self, detect):
+        from app import main
+        # 10x10 = 100 pixels; a tiny file can still declare giant dimensions
+        with mock.patch.object(main, "MAX_IMAGE_PIXELS", 50):
+            r = self.client.post(
+                "/api/analyze",
+                files={"file": ("p.jpg", io.BytesIO(photo()), "image/jpeg")},
+            )
+        self.assertEqual(r.json()["model"], "rejected")
+        self.assertIn("pixels", r.json()["error"])
+        detect.assert_not_called()
+
+
+class TestUploadRoute(unittest.TestCase):
+    def setUp(self):
+        from app import main
+        self.main = main
+        self.client = TestClient(main.app)
+        self.tmp = tempfile.TemporaryDirectory()
+        self.real_dir = main.UPLOAD_DIR
+        main.UPLOAD_DIR = Path(self.tmp.name)
+        (Path(self.tmp.name) / "abc123.jpg").write_bytes(b"\xff\xd8\xff")
+        (Path(self.tmp.name) / "notes.txt").write_text("private")
+
+    def tearDown(self):
+        self.main.UPLOAD_DIR = self.real_dir
+        self.tmp.cleanup()
+
+    def test_only_generated_jpg_names_are_served(self):
+        self.assertEqual(self.client.get("/uploads/abc123.jpg").status_code, 200)
+        self.assertEqual(self.client.get("/uploads/notes.txt").status_code, 404)
+        self.assertEqual(self.client.get("/uploads/.hidden.jpg").status_code, 404)
 
 
 class TestHeadersAndCors(unittest.TestCase):
