@@ -7,6 +7,7 @@
 # imports ultralytics inside a try/except, so with these requirements they simply
 # report "not available" and the Gemini path serves every photo.
 # Pinned to the versions the test suite ran against on 30 December 2026.
+# numpy 2.5 needs Python 3.12+, which Dockerfile and CI now use.
 # psycopg is not installed in the local test environment; its pin is the
 # current 3.3 release from PyPI and is first exercised by CI on a push/PR.
 fastapi==0.162.0

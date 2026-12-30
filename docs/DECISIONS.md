@@ -17,7 +17,8 @@ the reason and the cost, so the next person does not re-argue it from zero.
 
 ## Why Docker
 
-What we ship is `backend/Dockerfile` on `python:3.11-slim`.
+What we ship is `backend/Dockerfile` on `python:3.12-slim`. The pinned numpy
+release requires Python 3.12+, matching the CI runner.
 
 The backend imports torch, ultralytics, transformers and PIL, and the image
 carries roughly 150MB of YOLO and CLIP weights plus YOLOE's 572MB text encoder.

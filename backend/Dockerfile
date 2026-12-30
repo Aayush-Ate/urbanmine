@@ -5,7 +5,7 @@
 # The heavy image still exists as Dockerfile.full for local work, demos and any
 # host that wants the offline fallback:
 #     docker build -f Dockerfile.full -t urbanmine:full .
-FROM python:3.11-slim
+FROM python:3.12-slim
 
 WORKDIR /app
 
