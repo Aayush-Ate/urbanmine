@@ -18,6 +18,7 @@ buyer → Marketplace / Smart Match → POST /api/requests → contractor accept
 - **Backend**: FastAPI container on Vercel (slim image, ~655 MB), Neon Postgres (or `data.json` fallback)
 - **Vision**: One hosted Gemini model (`gemini-3.5-flash-lite` by default, `VLM_MODEL` can switch to `gemini-4-hydrogen` if desired). The four local passes (YOLOv8n, YOLOE/World, colour, CLIP) are gone — no torch, ultralytics, transformers, or CLIP dependency is required for the default path. A `requirements-slim.txt` keeps only the runtime deps.
 - **Auth**: JWT sessions via `/api/auth/register`, `/api/auth/login`, `/api/auth/me`, with profile editing, password reset, email verification, logout-all and a public seller profile
+- **Orders/UPI**: accepting a request creates an order with a server-calculated paise total and a standard `upi://pay` intent; the buyer submits a UTR, the seller approves or rejects it, and unpaid orders expire back to stock
 - **Measure**: 4‑corner perspective ruler (restored from pre‑zip tarball) + 2‑tap ruler; math in `src/lib/measureMath.js`
 - **Illustrations**: Four unDraw‑style SVG cards (sign‑in, upload, no‑matches, analysis error), recoloured to the app amber accent (`#fbb833`)
 
@@ -59,7 +60,7 @@ python -m uvicorn app.main:app --port 8000
 
 ```bash
 cd backend
-python -m pytest -q                           # 187 tests, all stdlib‑only; VLM stubbed
+python -m pytest -q                           # 201 tests, all stdlib‑only; VLM stubbed
 ```
 
 ### Docker
@@ -105,7 +106,8 @@ urbanmine/
 │   │   │   ├── scoring.py     distance + match score + quantity
 │   │   │   ├── ratelimit.py   per-client limit on the expensive route
 │   │   │   ├── bodycap.py     refuse over-cap request bodies before parsing
-│   │   │   ├── listings.py    expiry, duplicate guard, requested stock
+│   │   │   ├── listings.py    expiry, duplicate guard, stock reserve/release
+│   │   │   ├── orders.py      order state machine, paise totals, UPI intent
 │   │   │   ├── search.py      free-text search with catalog synonyms
 │   │   │   ├── mailer.py      SMTP delivery when configured, log otherwise
 │   │   │   └── notifications.py plain-text email wording
@@ -168,7 +170,8 @@ question does this file answer" in one sentence, the file is doing too much.
 | `app/ai/vlm.py` | What is in this photo, answered by a hosted model in one call? Validated against the catalog; returns `None` so the local path can take over. |
 | `app/core/ratelimit.py` | How often may one client call the expensive route? In‑memory sliding window, per instance. |
 | `app/core/bodycap.py` | How big may a request body be? Refuses over-cap `/api` bodies before multipart/JSON parsing. |
-| `app/core/listings.py` | Listing lifecycle: expiry, duplicate guard, requested stock. Pure, `now` passed in. |
+| `app/core/listings.py` | Listing lifecycle: expiry, duplicate guard, stock reserve/release. Pure, `now` passed in. |
+| `app/core/orders.py` | What happens to money and stock? Order state machine, paise totals and standard UPI deep-link format. Pure, no I/O. |
 | `app/core/search.py` | Free-text search expanded with the catalog's buyer synonyms. Pure, no I/O. |
 | `app/ai/cache.py` | Has this photo already been analysed? Bounded in-memory LRU keyed by model + image hash. |
 | `app/core/mailer.py` | How does email leave the server? SMTP when configured, a log line otherwise; never raises. |

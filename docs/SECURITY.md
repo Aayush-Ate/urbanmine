@@ -228,6 +228,41 @@ they are API-only by request.
 
 Tests: `tests/test_accounts.py` (20 cases). Suite is 187 tests.
 
+## Round 7 — 30 December 2026 (orders and UPI payments)
+
+Phase 4 adds orders created from accepted requests, server-calculated totals in
+integer paise, stock reservation/release and a UPI manual-UTR flow. The deep-link
+layout and the customer-submitted UTR review lifecycle are adapted from the
+open-source PayFlow gateway (MIT, Copyright (c) 2026 Pawan Kumar,
+https://github.com/pawan941394/payflow-upi-payment-gateway); only the standard
+NPCI `upi://pay` URI is used, so there is no new dependency and no gateway key.
+
+| # | Severity | Finding | Status |
+|---|---|---|---|
+| 51 | Medium | A client-controlled amount would let a buyer pay ₹1 for a ₹28,000 lot. | **Handled** — the order API accepts no amount; `total_paise` is computed server-side from the stored listing quantity × price with `Decimal` and `ROUND_HALF_UP`. |
+| 52 | Medium | Re-sending `accepted` on a request, or two concurrent accepts, could create two payable orders for one handshake. | **Handled** — an order is created only on the `pending` → `accepted` transition and keyed by `request_id`; the request's `order_id` points at it. |
+| 53 | Medium | The same UPI reference (UTR) could be submitted to pay two different orders, or a second submission could overwrite the first. | **Fixed** — references are trimmed, uppercased, format-checked (6–40 alphanumerics) and unique across all orders; the same reference on the same order is an idempotent 200, a different one is 409. Rejected references are recorded and cleared for a retry. |
+| 54 | Medium | An unpaid order could hold reserved stock forever, and cancel/expiry/refund could give the same quantity back twice. | **Fixed** — accepting a request takes the stock (`take_stock`); cancelling or expiring releases it once (`give_stock`), guarded by status transitions; refund restocks once only when `restock: true`. `ORDER_PAYMENT_TTL_MIN` (default 24 h) bounds the hold. |
+| 55 | Medium | Order endpoints are a new IDOR surface: order IDs are short, references are private, status changes move money/stock. | **Handled** — list/detail only show orders the user bought or sold; a stranger gets 403; only the buyer can submit a payment reference; only the seller can approve, reject or refund; unauthenticated calls are 401. |
+| 56 | Low | Building `upi://pay` from profile fields could smuggle extra URI parameters or a newline/space. | **Handled** — `upi_id` is regex-validated on profile update, every query field is percent-encoded, the note is truncated to 50 chars, and `tr` is the server-generated order id. |
+| 57 | Medium | UPI has no server-to-server confirmation in this flow: a buyer can type any UTR and claim payment. | **Accepted, PayFlow-style** — a submitted UTR only moves the order to `payment_review`; stock stays reserved and the seller must match the credit in their own bank/UPI app before `approve-payment` marks it paid. No automatic reconciliation yet. **Open** until a PSP/webhook provider is wired in. |
+| 58 | Low | Orders are kept after listing/account deletion (they are the money record), so a deleted user's id/name stays on past orders; a seller's VPA is stored on the profile. | **Documented tradeoff** — order history survives deletion on purpose; the VPA is shown only in orders to the participant buyer and in the seller's own `/api/auth/me`, never in the public profile. Both stay in the JSONB store as plain text (same as emails). |
+
+**Orders (`app/core/orders.py`, `backend/app/main.py`).** Lifecycle:
+`pending_payment` → `payment_review` (buyer submits UTR) → `paid` (seller
+approves) → `refunded` (optional restock); `pending_payment` → `cancelled` or
+`expired` releases the reserved stock. Every transition appends to the order's
+`history`, and `GET /api/orders` / `GET /api/orders/{id}` render a `payment`
+object (amount, paise, payee VPA, `upi_uri`, `ready`). Email notices go to the
+seller on submission and to the buyer on approval/rejection.
+
+**Not verified here:** no real UPI app or bank was called — tests pin the URI
+format and state machine only; there is no QR image endpoint (the frontend can
+encode the returned `upi_uri` later); and the existing UI has no orders screen
+yet.
+
+Tests: `tests/test_orders.py` (14 cases). Suite is 201 tests.
+
 ## What changed
 
 **CORS (`backend/app/main.py`).** Credentials off, methods and headers pinned to

@@ -41,7 +41,8 @@ answers, it is doing too much.
 | `backend/app/ai/vlm.py` | `vlm_detect(bytes)`, `configured()` | The hosted provider. Validates the model's JSON against the catalog; returns `None` on any failure so the caller falls back. |
 | `backend/app/core/ratelimit.py` | `SlidingWindow(limit, window_s).allow(key)` | In-memory, per instance. No persistence, no shared state — say so if asked. |
 | `backend/app/core/bodycap.py` | `BodyCapMiddleware` | Request-body ceiling for `/api/*` applied before parsing. |
-| `backend/app/core/listings.py` | `expire_listings`, `duplicate_listing`, `stock_allows` | Listing lifecycle: expiry, duplicate guard, requested stock. Pure, `now` passed in. |
+| `backend/app/core/listings.py` | `expire_listings`, `duplicate_listing`, `stock_allows`, `take_stock`, `give_stock` | Listing lifecycle: expiry, duplicate guard, stock reservation/release. Pure, `now` passed in. |
+| `backend/app/core/orders.py` | `make_order`, `payment_details`, `expire_orders`, `submit_payment`, `approve_payment`, `reject_payment`, `cancel_order`, `refund_order` | Order state machine, paise totals and UPI deep-link format. Pure over dicts. |
 | `backend/app/core/search.py` | `matches_query(listing, query)` | Free-text listing search expanded with `SEARCH_SYNONYMS`. Pure, no I/O. |
 | `backend/app/ai/cache.py` | `AnalysisCache(max_entries, ttl_s)` | In-memory LRU keyed by model + image hash. Per instance, no persistence. |
 | `backend/app/storage/cleanup.py` | `prune_orphans(older_than_s)`, `referenced_fids(db)` | Removing uploads no listing points at any more. |

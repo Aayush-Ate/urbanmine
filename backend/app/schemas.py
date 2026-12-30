@@ -198,12 +198,16 @@ class LoginRequest(BaseModel):
 
 
 PHONE_RE = re.compile(r"^\+?[0-9()\- ]{6,20}$")
+UPI_VPA_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._\-]{1,63}@[A-Za-z][A-Za-z0-9]{1,63}$")
+UPI_REFERENCE_RE = re.compile(r"^[A-Za-z0-9]{6,40}$")
 
 
 class ProfilePatch(BaseModel):
     name: Optional[str] = Field(default=None, max_length=80)
     phone: Optional[str] = Field(default=None, max_length=20)
     company: Optional[str] = Field(default=None, max_length=120)
+    # Seller's UPI VPA, shown only in orders to the buyer paying it.
+    upi_id: Optional[str] = Field(default=None, max_length=100)
 
     @field_validator("name")
     @classmethod
@@ -231,6 +235,34 @@ class ProfilePatch(BaseModel):
     @classmethod
     def clean_company(cls, v):
         return v.strip() if isinstance(v, str) else v
+
+    @field_validator("upi_id")
+    @classmethod
+    def clean_upi_id(cls, v):
+        if v is None:
+            return None
+        cleaned = v.strip()
+        if cleaned == "":
+            return ""
+        if not UPI_VPA_RE.match(cleaned):
+            raise ValueError("Enter a valid UPI ID like name@bank")
+        return cleaned
+
+
+class PaymentSubmit(BaseModel):
+    reference: str = Field(min_length=6, max_length=40)
+
+    @field_validator("reference")
+    @classmethod
+    def clean_reference(cls, v):
+        cleaned = v.strip().upper()
+        if not UPI_REFERENCE_RE.match(cleaned):
+            raise ValueError("Enter the UPI reference (UTR), letters and digits only")
+        return cleaned
+
+
+class RefundRequest(BaseModel):
+    restock: bool = False
 
 
 class PasswordChange(BaseModel):

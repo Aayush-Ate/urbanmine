@@ -176,6 +176,7 @@ def public_user(user: dict) -> dict:
         "email": user["email"],
         "phone": user.get("phone", ""),
         "company": user.get("company", ""),
+        "upi_id": user.get("upi_id", ""),
         "email_verified": bool(user.get("email_verified", False)),
     }
 

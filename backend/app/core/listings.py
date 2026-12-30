@@ -101,3 +101,28 @@ def stock_allows(listing, requested):
     available = float(listing.get("quantity", 0) or 0)
     wanted = float(request_quantity(listing, requested) or 0)
     return wanted > 0 and wanted <= available
+
+
+def _clean_qty(value):
+    value = round(float(value), 4)
+    return int(value) if value.is_integer() else value
+
+
+def take_stock(listing, quantity):
+    """Remove quantity from a listing (sale or reservation); sold at zero."""
+    available = float(listing.get("quantity", 0) or 0)
+    remaining = max(0.0, available - float(quantity or 0))
+    listing["quantity"] = _clean_qty(remaining)
+    if remaining <= 0:
+        listing["status"] = "sold"
+    return listing["quantity"]
+
+
+def give_stock(listing, quantity):
+    """Return reserved quantity to a listing, reactivating one that sold out."""
+    available = float(listing.get("quantity", 0) or 0)
+    restored = available + float(quantity or 0)
+    listing["quantity"] = _clean_qty(restored)
+    if listing.get("status") == "sold" and restored > 0:
+        listing["status"] = "active"
+    return listing["quantity"]

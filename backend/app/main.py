@@ -37,22 +37,30 @@ from app.auth import (
 from app.core.bodycap import BodyCapMiddleware
 from app.core.catalog import MATERIAL_META
 from app.core.listings import (
-    duplicate_listing, expire_listings, next_expiry, request_quantity, stock_allows,
+    duplicate_listing, expire_listings, next_expiry, request_quantity, stock_allows, take_stock,
 )
 from app.core.mailer import send_email, smtp_configured
 from app.core.notifications import (
     new_request as new_request_email,
+    payment_confirmed as payment_confirmed_email,
+    payment_rejected as payment_rejected_email,
+    payment_submitted as payment_submitted_email,
     request_answered as request_answered_email,
     reset_password as reset_password_email,
     verify_email as verify_email_message,
+)
+from app.core.orders import (
+    OrderError, approve_payment, cancel_order, expire_orders, make_order, normalise_reference,
+    order_for_request, payment_details, reference_in_use, refund_order, reject_payment,
+    release_order_stock, submit_payment,
 )
 from app.core.ratelimit import SlidingWindow, client_ip
 from app.core.scoring import haversine_km, match_score
 from app.core.search import matches_query
 from app.schemas import (
     AccountDelete, BuyerRequest, ForgotPassword, ListingConfirm, ListingPatch, LoginRequest,
-    MatchRequest, PasswordChange, ProfilePatch, RegisterRequest, ReportCreate, ReportPatch,
-    RequestPatch, ResetPassword, VerifyEmail,
+    MatchRequest, PasswordChange, PaymentSubmit, ProfilePatch, RefundRequest, RegisterRequest,
+    ReportCreate, ReportPatch, RequestPatch, ResetPassword, VerifyEmail,
 )
 from app.storage.cleanup import prune_orphans
 from app.storage.images import THUMB_MAX, photo_jpeg
@@ -96,6 +104,10 @@ EMAIL_LIMIT = SlidingWindow(limit=int(os.getenv("EMAIL_PER_5_MIN", "30")), windo
 
 # Reports are rows in the same document; a cap stops one account flooding it.
 REPORT_LIMIT = SlidingWindow(limit=int(os.getenv("REPORTS_PER_HOUR", "20")), window_s=3600)
+
+# How long an accepted request's order waits for payment before the reserved
+# quantity goes back to the listing. 24 hours by default; 0 disables expiry.
+ORDER_PAYMENT_TTL_MIN = float(os.getenv("ORDER_PAYMENT_TTL_MIN", "1440"))
 
 # Active listings older than this are marked expired and hidden from search,
 # match and new requests. Owners can renew by PATCHing status back to active.
@@ -216,7 +228,7 @@ def update_me(p: ProfilePatch, user: dict = Depends(get_current_user)):
         if not current:
             raise HTTPException(status_code=401, detail="User not found")
         changes = p.model_dump(exclude_none=True)
-        for field in ("name", "phone", "company"):
+        for field in ("name", "phone", "company", "upi_id"):
             if field in changes:
                 current[field] = changes[field]
         save_db(db)
@@ -369,6 +381,7 @@ def delete_me(payload: AccountDelete, user: dict = Depends(get_current_user)):
                 rep for rep in db["reports"]
                 if rep.get("reporter_id") != uid and rep.get("listing_id") not in owned
             ]
+        # Orders deliberately stay: they are the money record of the trade.
         db["users"] = [u for u in db["users"] if u.get("id") != uid]
         save_db(db)
     # Listing photos are left to the orphan sweep, which already runs for uploads.
@@ -396,9 +409,12 @@ def _now():
 
 
 def _fresh_db():
-    """Load the store and sweep expired listings. Call while holding db_lock."""
+    """Load the store and sweep expired listings and unpaid orders. Hold db_lock."""
     db = load_db()
-    if expire_listings(db, _now(), LISTING_TTL_DAYS):
+    now = _now()
+    listings_changed = expire_listings(db, now, LISTING_TTL_DAYS)
+    orders_changed = expire_orders(db, now)
+    if listings_changed or orders_changed:
         save_db(db)
     return db
 
@@ -831,17 +847,7 @@ def _apply_request_acceptance(db, req):
     listing = next((l for l in db["listings"] if l["id"] == req.get("listing_id")), None)
     if not listing:
         return
-    req_qty = request_quantity(listing, req.get("quantity"))
-    avail_qty = listing.get("quantity", 0)
-    if req_qty is not None and 0 < req_qty < avail_qty:
-        remaining = round(avail_qty - req_qty, 4)
-        if isinstance(avail_qty, int) and isinstance(req_qty, int):
-            remaining = int(remaining)
-        listing["quantity"] = remaining
-        if remaining <= 0:
-            listing["status"] = "sold"
-    else:
-        listing["status"] = "sold"
+    take_stock(listing, request_quantity(listing, req.get("quantity")))
 
 
 @app.patch("/api/requests/{rid}")
@@ -875,9 +881,26 @@ def patch_request(rid: str, p: RequestPatch, background: BackgroundTasks,
                         status_code=409,
                         detail=f"Only {float(listing.get('quantity', 0)):g} left in this listing",
                     )
+                accepted_qty = request_quantity(listing, r.get("quantity"))
                 _apply_request_acceptance(db, r)
             changed = prev_status == "pending" and p.status in ("accepted", "declined")
             r["status"] = p.status
+            if changed and p.status == "accepted":
+                # one order per accepted request; accepting twice must not
+                # create a second payable order for the same handshake
+                orders = db.setdefault("orders", [])
+                existing = order_for_request(orders, r.get("id"))
+                if existing is None:
+                    buyer_user = find_user(db, r.get("buyer_id"))
+                    seller_user = find_user(db, listing.get("owner_id")) or user
+                    order = make_order(
+                        listing, r, buyer_user, seller_user, accepted_qty, _now(),
+                        ORDER_PAYMENT_TTL_MIN,
+                    )
+                    orders.insert(0, order)
+                    r["order_id"] = order["id"]
+                else:
+                    r["order_id"] = existing["id"]
             save_db(db)
             answered = {**r, "direction": "incoming"}
             if changed:
@@ -894,6 +917,181 @@ def patch_request(rid: str, p: RequestPatch, background: BackgroundTasks,
         )
         background.add_task(send_email, buyer["email"], subject, body)
     return answered
+
+
+# ------------------------------------------------------------------- orders
+
+def _render_order(order, db, viewer_id):
+    seller = find_user(db, order.get("seller_id"))
+    out = {**order, "payment": payment_details(order, seller)}
+    if viewer_id == order.get("buyer_id"):
+        out["direction"] = "buyer"
+    elif viewer_id == order.get("seller_id"):
+        out["direction"] = "seller"
+    return out
+
+
+def _find_order(db, oid):
+    return next((o for o in db.get("orders", []) if o.get("id") == oid), None)
+
+
+def _order_participant(order, user):
+    return user["id"] in (order.get("buyer_id"), order.get("seller_id"))
+
+
+@app.get("/api/orders")
+def list_orders(status: Optional[str] = Query(
+        None, pattern="^(pending_payment|payment_review|paid|cancelled|expired|refunded)$"),
+        user: dict = Depends(get_current_user)):
+    with db_lock:
+        db = _fresh_db()
+        orders = [o for o in db.get("orders", []) if _order_participant(o, user)]
+        if status:
+            orders = [o for o in orders if o.get("status") == status]
+        return [_render_order(o, db, user["id"]) for o in orders]
+
+
+@app.get("/api/orders/{oid}")
+def get_order(oid: str, user: dict = Depends(get_current_user)):
+    with db_lock:
+        db = _fresh_db()
+        order = _find_order(db, oid)
+        if not order:
+            raise HTTPException(status_code=404, detail="order not found")
+        if not _order_participant(order, user):
+            raise HTTPException(status_code=403, detail="Only the buyer or seller can view this order")
+        return _render_order(order, db, user["id"])
+
+
+@app.post("/api/orders/{oid}/pay")
+def submit_order_payment(oid: str, payload: PaymentSubmit, background: BackgroundTasks,
+                         user: dict = Depends(get_current_user)):
+    reference = normalise_reference(payload.reference)
+    seller = None
+    changed = False
+    with db_lock:
+        db = _fresh_db()
+        order = _find_order(db, oid)
+        if not order:
+            raise HTTPException(status_code=404, detail="order not found")
+        if order.get("buyer_id") != user["id"]:
+            raise HTTPException(status_code=403, detail="Only the buyer can submit payment for this order")
+        if reference_in_use(db.get("orders", []), reference, exclude_id=oid):
+            raise HTTPException(status_code=409, detail="That payment reference is already used by another order")
+        try:
+            changed = submit_payment(order, reference, _now())
+        except OrderError as e:
+            raise HTTPException(status_code=409, detail=str(e))
+        if changed:
+            save_db(db)
+            seller = find_user(db, order.get("seller_id"))
+        rendered = _render_order(order, db, user["id"])
+    if changed and seller and seller.get("email"):
+        subject, body = payment_submitted_email(
+            seller.get("name") or "Seller", order.get("listing_title", ""),
+            order.get("buyer_name", ""), order["id"], reference,
+        )
+        background.add_task(send_email, seller["email"], subject, body)
+    return rendered
+
+
+@app.post("/api/orders/{oid}/approve-payment")
+def approve_order_payment(oid: str, background: BackgroundTasks,
+                          user: dict = Depends(get_current_user)):
+    buyer = None
+    changed = False
+    with db_lock:
+        db = _fresh_db()
+        order = _find_order(db, oid)
+        if not order:
+            raise HTTPException(status_code=404, detail="order not found")
+        if order.get("seller_id") != user["id"]:
+            raise HTTPException(status_code=403, detail="Only the seller can approve payment")
+        try:
+            changed = approve_payment(order, _now())
+        except OrderError as e:
+            raise HTTPException(status_code=409, detail=str(e))
+        if changed:
+            save_db(db)
+            buyer = find_user(db, order.get("buyer_id"))
+        rendered = _render_order(order, db, user["id"])
+    if changed and buyer and buyer.get("email"):
+        subject, body = payment_confirmed_email(
+            buyer.get("name") or order.get("buyer_name", ""),
+            order.get("listing_title", ""), order["id"],
+        )
+        background.add_task(send_email, buyer["email"], subject, body)
+    return rendered
+
+
+@app.post("/api/orders/{oid}/reject-payment")
+def reject_order_payment(oid: str, background: BackgroundTasks,
+                         user: dict = Depends(get_current_user)):
+    buyer = None
+    rejected_ref = ""
+    with db_lock:
+        db = _fresh_db()
+        order = _find_order(db, oid)
+        if not order:
+            raise HTTPException(status_code=404, detail="order not found")
+        if order.get("seller_id") != user["id"]:
+            raise HTTPException(status_code=403, detail="Only the seller can reject payment")
+        rejected_ref = order.get("payment_reference") or ""
+        try:
+            changed = reject_payment(order, _now(), ORDER_PAYMENT_TTL_MIN)
+        except OrderError as e:
+            raise HTTPException(status_code=409, detail=str(e))
+        if changed:
+            save_db(db)
+            buyer = find_user(db, order.get("buyer_id"))
+        rendered = _render_order(order, db, user["id"])
+    if changed and buyer and buyer.get("email"):
+        subject, body = payment_rejected_email(
+            buyer.get("name") or order.get("buyer_name", ""),
+            order.get("listing_title", ""), order["id"], rejected_ref,
+        )
+        background.add_task(send_email, buyer["email"], subject, body)
+    return rendered
+
+
+@app.post("/api/orders/{oid}/cancel")
+def cancel_order_route(oid: str, user: dict = Depends(get_current_user)):
+    with db_lock:
+        db = _fresh_db()
+        order = _find_order(db, oid)
+        if not order:
+            raise HTTPException(status_code=404, detail="order not found")
+        if not _order_participant(order, user):
+            raise HTTPException(status_code=403, detail="Only the buyer or seller can cancel this order")
+        try:
+            changed = cancel_order(order, user["id"], _now())
+        except OrderError as e:
+            raise HTTPException(status_code=409, detail=str(e))
+        if changed:
+            # returning the reserved stock once is the whole point of cancel
+            release_order_stock(db, order)
+            save_db(db)
+        return _render_order(order, db, user["id"])
+
+
+@app.post("/api/orders/{oid}/refund")
+def refund_order_route(oid: str, payload: RefundRequest, user: dict = Depends(get_current_user)):
+    with db_lock:
+        db = _fresh_db()
+        order = _find_order(db, oid)
+        if not order:
+            raise HTTPException(status_code=404, detail="order not found")
+        if order.get("seller_id") != user["id"]:
+            raise HTTPException(status_code=403, detail="Only the seller can refund this order")
+        try:
+            changed = refund_order(order, _now(), restock=payload.restock)
+        except OrderError as e:
+            raise HTTPException(status_code=409, detail=str(e))
+        if changed:
+            if payload.restock:
+                release_order_stock(db, order)
+            save_db(db)
+        return _render_order(order, db, user["id"])
 
 
 @app.get("/api/materials")

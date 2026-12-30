@@ -65,3 +65,37 @@ def request_answered(buyer_name, listing_title, status, seller_name, seller_comp
             "The listing may still be available to request again.\n"
         )
     return subject, body
+
+
+def payment_submitted(seller_name, listing_title, buyer_name, order_id, reference):
+    subject = f"Payment submitted for order {order_id}"
+    body = (
+        f"Hi {seller_name},\n\n"
+        f"{buyer_name} says they paid for {listing_title} (order {order_id}).\n\n"
+        f"Reference: {reference}\n\n"
+        "Check your UPI app for the credit, then approve or reject the payment "
+        "in UrbanMine. The order stays on hold until you do.\n"
+    )
+    return subject, body
+
+
+def payment_confirmed(buyer_name, listing_title, order_id):
+    subject = f"Payment confirmed for {listing_title}"
+    body = (
+        f"Hi {buyer_name},\n\n"
+        f"The seller confirmed your payment for {listing_title} (order {order_id}).\n\n"
+        "Speak to the seller to arrange pickup.\n"
+    )
+    return subject, body
+
+
+def payment_rejected(buyer_name, listing_title, order_id, reference=""):
+    subject = f"Payment reference rejected for order {order_id}"
+    shown = f" ({reference})" if reference else ""
+    body = (
+        f"Hi {buyer_name},\n\n"
+        f"The seller could not match your payment reference{shown} for "
+        f"{listing_title} (order {order_id}).\n\n"
+        "Check the UTR in your UPI app and submit the correct reference in UrbanMine.\n"
+    )
+    return subject, body

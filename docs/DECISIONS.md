@@ -189,9 +189,23 @@ right step before there are a few hundred labelled site photos.
 | A share link died with the laptop | The localhost-first rule in `README.md`, and `scripts/publish-here.py` for the frozen build |
 | The docs and the tree disagreed | This restructure: `docs/DEPLOY.md`, `docs/PROJECT-FULLSTACK.md`, and one README |
 
+## Why a manual UPI intent instead of a payment gateway
+
+UrbanMine collects UPI payments without taking a cut, so the order flow uses the
+standard NPCI `upi://pay` deep link (money goes straight to the seller's VPA)
+rather than a PSP SDK. The URI layout and the customer-submitted UTR review
+lifecycle are adapted from the MIT-licensed PayFlow gateway
+(https://github.com/pawan941394/payflow-upi-payment-gateway): buyer pays in any
+UPI app, submits the reference, seller matches it in their bank app and
+approves. It costs no dependency, no KYC and no fee; the tradeoff is that
+confirmation is manual until a PSP or webhook verifier is plugged into the same
+order states. Orders, totals and stock reservations live in `app/core/orders.py`
+so a real gateway can replace only the payment provider side later.
+
 ## What is still open
 
-- Auth, payments and buyer/contractor chat. Requests are a handshake only.
+- Buyer/contractor chat, and automatic payment reconciliation (the UPI flow is
+  manual UTR approval, not a PSP webhook).
 - Real LCA factors. The CO2 numbers in `catalog.py` are estimates, and the impact
   panel says so.
 - Splitting the JSONB row into real tables, before concurrent writes matter.
