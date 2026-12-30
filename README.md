@@ -60,7 +60,7 @@ python -m uvicorn app.main:app --port 8000
 
 ```bash
 cd backend
-python -m pytest -q                           # 201 tests, all stdlib‑only; VLM stubbed
+python -m pytest -q                           # 215 tests, all stdlib‑only; VLM stubbed
 ```
 
 ### Docker
@@ -92,8 +92,10 @@ urbanmine/
 │   ├── DECISIONS.md           why docker, why Neon, why Postgres and not SQLite,
 │   │                          and where each hard problem was actually solved
 │   ├── DEPLOY.md              live URLs and every deploy command
+│   ├── OPERATIONS.md          backups, restore, logs, health checks
 │   └── PROJECT-FULLSTACK.md   module-by-module code reference
 ├── scripts/
+│   ├── backup.py          zip state + photos; restore from archive
 │   ├── publish-here.py    publish frontend/dist to here.now
 │   ├── publish-pick.py    publish a few times, keep the nicest slug
 │   └── deploy-space.sh    clean copy of backend/ to a Hugging Face Space
@@ -104,7 +106,8 @@ urbanmine/
 │   │   ├── core/
 │   │   │   ├── catalog.py     16 materials: units, salvage prices, CO2, prompts, gates
 │   │   │   ├── scoring.py     distance + match score + quantity
-│   │   │   ├── ratelimit.py   per-client limit on the expensive route
+│   │   │   ├── ratelimit.py   per-client limit; memory or shared store bucket
+│   │   │   ├── reqlog.py      access log line + X-Request-ID
 │   │   │   ├── bodycap.py     refuse over-cap request bodies before parsing
 │   │   │   ├── listings.py    expiry, duplicate guard, stock reserve/release
 │   │   │   ├── orders.py      order state machine, paise totals, UPI intent
@@ -133,11 +136,12 @@ urbanmine/
     ├── package.json
     └── src/
         ├── main.jsx
-        ├── App.jsx            shell + Upload / Market / Match / Requests / Impact
+        ├── App.jsx            shell + Upload / Market / Match / Requests
         ├── components/
         │   ├── LocationPicker.jsx
         │   ├── MeasureModal.jsx   4‑corner + 2‑tap ruler
         │   ├── AuthModal.jsx    sign‑in / sign‑up with amber illustration
+        │   ├── PaymentsPanel.jsx UPI payment slips (built, tab parked for gateway phase)
         │   └── ScanIllustration.jsx amber loader
         ├── lib/
         │   ├── cesium.js
@@ -168,7 +172,8 @@ question does this file answer" in one sentence, the file is doing too much.
 | `app/core/scoring.py` | How near, how much, how good a match? `haversine_km`, `qty_for`, `match_score`. Pure maths, no I/O. |
 | `app/ai/vision.py` | What is in this photo? Gemini‑only: returns `AnalysisUnavailable` → 503 instead of an empty "clean site". |
 | `app/ai/vlm.py` | What is in this photo, answered by a hosted model in one call? Validated against the catalog; returns `None` so the local path can take over. |
-| `app/core/ratelimit.py` | How often may one client call the expensive route? In‑memory sliding window, per instance. |
+| `app/core/ratelimit.py` | How often may one client call the expensive route? Memory bucket in JSON mode, shared store bucket in Postgres mode. |
+| `app/core/reqlog.py` | What happened on this request? Access log line and `X-Request-ID`, no bodies or tokens. |
 | `app/core/bodycap.py` | How big may a request body be? Refuses over-cap `/api` bodies before multipart/JSON parsing. |
 | `app/core/listings.py` | Listing lifecycle: expiry, duplicate guard, stock reserve/release. Pure, `now` passed in. |
 | `app/core/orders.py` | What happens to money and stock? Order state machine, paise totals and standard UPI deep-link format. Pure, no I/O. |
@@ -183,7 +188,10 @@ question does this file answer" in one sentence, the file is doing too much.
 Frontend is the same idea: `App.jsx` for the shell and the five panels,
 `LocationPicker` for "where is this", `MeasureModal` + `measureMath` for "how
 big is this", `cesium.js` for the globe, `styles.css` for the look.
-`AuthModal.jsx` + `ScanIllustration.jsx` for sign‑in and the amber loader.
+`PaymentsPanel.jsx` is built and parked for the payment-gateway phase: its tab
+is hidden for now, and the component holds the paper UPI challan UI (payee ID,
+reference, UTR submit, seller approve/reject, refund). `AuthModal.jsx` +
+`ScanIllustration.jsx` handle sign‑in and the amber loader.
 Match score is material 40, quantity 25, distance 20 (zero past 50 km), condition 15.
 Quantities come from measured coverage, never from a random number.
 
@@ -284,4 +292,5 @@ be revived. So: demo on localhost, publish only when explicitly asked.
 - [`docs/PROJECT-FULLSTACK.md`](docs/PROJECT-FULLSTACK.md) — the codebase
   module by module.
 - [`docs/DEPLOY.md`](docs/DEPLOY.md) — hosts, aliases, deploy commands.
+- [`docs/OPERATIONS.md`](docs/OPERATIONS.md) — backups, restore, access logs, CI checks.
 - [`AGENTS.md`](AGENTS.md) — the rules for editing this repo.

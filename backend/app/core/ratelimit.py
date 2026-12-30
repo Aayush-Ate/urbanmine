@@ -1,9 +1,12 @@
-"""A per-client limit for the expensive route.
+"""A per-client limit for the expensive route and the auth routes.
 
-In memory and per instance on purpose: it stops one browser from queueing
-twenty analyses, which is what a demo needs. A restart forgets the counts and
-several instances each keep their own, so this is a speed bump, not a firewall.
-The real ceiling for a launch is a shared store (Redis) or a gateway rule.
+Two backends answer the same `allow(key)` question:
+- `SlidingWindow` is in memory and per instance (JSON store / local dev). A
+  restart forgets the counts and two instances count separately.
+- `DbWindow` keeps the buckets in the shared store row and is chosen
+  automatically when DATABASE_URL is set, so every Postgres-backed instance
+  shares the same limit. That row is the same one writes lock, so the bucket
+  is consistent across instances without Redis.
 """
 import os
 import threading
@@ -76,3 +79,43 @@ class SlidingWindow:
                     if v and now - v[-1] < self.window_s
                 }
             return allowed
+
+
+class DbWindow:
+    """Sliding window persisted in the shared store row (Postgres mode)."""
+
+    def __init__(self, limit, window_s):
+        self.limit = max(1, int(limit))
+        self.window_s = float(window_s)
+
+    def allow(self, key):
+        from app.storage import store
+        now = time.time()
+        with store.db_lock:
+            db = store.load_db()
+            buckets = db.setdefault("rate_limits", {})
+            old = buckets.get(key, [])
+            hits = [t for t in old if now - t < self.window_s]
+            allowed = len(hits) < self.limit
+            if allowed:
+                hits.append(now)
+            changed = allowed or len(hits) != len(old)
+            buckets[key] = hits
+            if len(buckets) > 2048:
+                buckets = {
+                    k: v for k, v in buckets.items()
+                    if v and now - v[-1] < self.window_s
+                }
+                db["rate_limits"] = buckets
+                changed = True
+            if changed:
+                store.save_db(db)
+            return allowed
+
+
+def make_window(limit, window_s):
+    """Shared store bucket when Postgres is configured, memory otherwise."""
+    from app.storage import store
+    if store.DATABASE_URL:
+        return DbWindow(limit, window_s)
+    return SlidingWindow(limit, window_s)

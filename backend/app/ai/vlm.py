@@ -17,6 +17,7 @@ that into a 503 rather than pretending the site is empty.
 import base64
 import io
 import json
+import logging
 import math
 import os
 import time
@@ -341,5 +342,5 @@ def vlm_detect(raw):
         # There is no local fallback any more, so this is the whole story: the
         # caller turns it into a 503 rather than pretending the site is empty.
         last_error = f"{type(e).__name__}: {e}"
-        print("VLM unavailable:", last_error)
+        logging.getLogger(__name__).warning("VLM unavailable: %s", last_error)
         return None

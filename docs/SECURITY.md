@@ -30,7 +30,7 @@ independent audit before real users put real money through it.
 | 9 | High | `DELETE /api/listings/{id}` and `PATCH` on listings and requests have **no authentication**. Anyone who can reach the URL can delete inventory. | **Fixed** — JWT auth and owner checks shipped 6 Dec 2026; verified in Round 2 |
 | 10 | Medium | Third-party scripts load without integrity hashes: Cesium from jsDelivr, fonts from Google Fonts. A compromised CDN could run code in the page. | **Open — CSP written report-only, not yet deployed; SRI still missing** |
 | 11 | Low | `?debug=1` on analyze returns internal detection state. No secrets, but it is an unbounded surface. | **Open** |
-| 12 | Info | Dependency ranges are `>=`, not pinned, so builds pick up new releases unreviewed. | **Open** |
+| 12 | Info | Dependency ranges are `>=`, not pinned, so builds pick up new releases unreviewed. | **Partially fixed** — `requirements-slim.txt` is pinned to the tested versions (psycopg bounded until CI exercises it); legacy `requirements.txt` still uses ranges |
 
 ## Round 2 — 14 December 2026 (local pentest)
 
@@ -128,7 +128,7 @@ a deployed instance.
 | 31 | Low | Deleting a listing checked photo reuse with a substring test, so `/uploads/xabc.jpg` kept `/uploads/abc.jpg` alive forever. | **Fixed** — file names are compared whole. |
 | 32 | Low | A whitespace-only `title` or `unit` was stored as-is on a listing. | **Fixed** — trimmed, with the generated title / catalog unit as fallback. |
 | 33 | Medium | Anonymous `/api/analyze` calls write a photo and thumbnail to durable storage, and nothing ever removes photos that never became a listing. | **Fixed** — Round 5 orphan sweep |
-| 34 | Low | The `debug` flag on `/api/analyze` is a form field, so the Cloudflare rule matching `debug=1` in the query string does not block it. The payload is only provider/verification/site flags, but the surface is still unbounded. | **Open** — gate the field or remove it once nothing reads it. |
+| 34 | Low | The `debug` flag on `/api/analyze` is a form field, so the Cloudflare rule matching `debug=1` in the query string does not block it. The payload is only provider/verification/site flags, but the surface is still unbounded. | **Fixed** — Round 8 made it a query parameter; the edge rule now blocks it |
 
 **Body cap (`app/core/bodycap.py`).** Pure ASGI middleware; checks a declared
 `Content-Length` before reading, and also caps a streamed (chunked) body. `/api`
@@ -258,10 +258,60 @@ seller on submission and to the buyer on approval/rejection.
 
 **Not verified here:** no real UPI app or bank was called — tests pin the URI
 format and state machine only; there is no QR image endpoint (the frontend can
-encode the returned `upi_uri` later); and the existing UI has no orders screen
-yet.
+encode the returned `upi_uri` later); the Payments panel was added to the
+frontend afterwards and checked against a local backend.
 
 Tests: `tests/test_orders.py` (14 cases). Suite is 201 tests.
+
+## Round 8 — 30 December 2026 (production hardening pass)
+
+The last backend pass closes the production-readiness items that were still
+open. No new service or dependency was added, and nothing was deployed.
+
+| # | Severity | Finding | Status |
+|---|---|---|---|
+| 59 | High | In Postgres mode every write did load → mutate → save on the single JSONB row from separate connections. Two instances could load the same snapshot and the second save erased the first change. | **Fixed** — `db_lock` is now a row-locked transaction (`SELECT ... FOR UPDATE`) when `DATABASE_URL` is set; every existing `with db_lock:` block loads, mutates and saves on one connection and commits at exit (rollback on error). Nested blocks reuse the transaction. JSON mode stays one process RLock. |
+| 60 | Medium | Rate limits lived in process memory: a restart forgot them and N instances allowed N times the limit. | **Fixed** — `make_window` returns `DbWindow` when Postgres is configured; buckets persist in the shared state row under the same row lock, so every instance shares one limit. JSON mode keeps the in-memory `SlidingWindow`. |
+| 61 | Low | The `?debug=1` edge rule matched the query string but `/api/analyze` read a form field, so the rule blocked nothing (finding 34). | **Fixed** — `debug` is now a query parameter; tests pin that the form field alone is ignored. The Cloudflare rule now matches the real surface. |
+| 62 | Medium | No backup routine, no structured request log and no automated regression run; a lost row or a mystery 500 had no runbook. | **Added** — `scripts/backup.py` zips state + photos and restores with filename checks; `RequestLogMiddleware` logs method/path/status/duration with `X-Request-ID` (no bodies, query or tokens); `.github/workflows/ci.yml` runs backend tests and the frontend build; `docs/OPERATIONS.md` is the runbook. |
+| 63 | Low | Operational coverage still has gaps. | **Open** — backups are scripted but not scheduled by the host; external monitoring/log shipping is not wired; the Postgres branches of the row lock and `backup.py` have not been exercised against a live Postgres in this repo (tests use a fake connection and JSON mode). |
+
+**Writes (`app/storage/store.py`).** `_PgRowLock` keeps one connection and
+one `SELECT ... FOR UPDATE` per `with db_lock:` block. `load_db()` returns the
+locked snapshot inside the block and `save_db()` upserts through the same
+connection; exit commits (or rolls back on an exception). State lives in a
+per-context stack, so parallel worker threads never share a connection and
+nested blocks do not deadlock.
+
+**Rate limits (`app/core/ratelimit.py`).** `DbWindow` stores timestamps in
+`data["rate_limits"]`; the dict is pruned past 2048 keys and old hits expire on
+read. `make_window` picks it only when `store.DATABASE_URL` is set.
+
+**Backups (`scripts/backup.py`, `docs/OPERATIONS.md`).** One zip with
+`state.json` plus `uploads/[A-Za-z0-9]{1,40}.jpg`; written via temp file and
+rename, optional `--keep` retention, restore refuses unsafe names. Tested for the
+JSON store; the Postgres path needs a live drill.
+
+**Logs (`app/core/reqlog.py`).** Every response carries `X-Request-ID`; setting
+`LOG_LEVEL=INFO` enables one line per request. `/uploads/*` successes are
+skipped to keep logs quiet. The hosted model now logs failures through
+`logging` instead of `print`.
+
+Tests: `tests/test_phase5.py` (9 cases), plus debug-query cases in
+`tests/test_analyze.py`. Suite is 211 tests.
+
+## Round 9 — 30 December 2026 (small bug pass)
+
+A short pass over state transitions found while parking the payment UI.
+
+| # | Severity | Finding | Status |
+|---|---|---|---|
+| 64 | Medium | Deleting a listing left its unpaid orders in `pending_payment`; the buyer could still submit a reference and pay for a listing that no longer existed. | **Fixed** — deleting a listing cancels its unpaid orders (the order is kept as history). |
+| 65 | Medium | Deleting an account left unpaid orders on either side holding the other party's stock forever, or paying a deleted seller. | **Fixed** — deleting a user cancels their unpaid orders and returns the reserved quantity to the listing before the account's listings are removed. |
+| 66 | Low | A fully accepted listing sits at quantity 0; the owner could PATCH `status: active` without a quantity and put a 0-unit lot back on the marketplace. | **Fixed** — reactivating a 0-quantity listing without sending a new quantity is a 400. |
+| 67 | Info | Frontend Payments tab was built before the gateway phase; user asked to keep payments last and hide the tab for now. | **Handled** — `PaymentsPanel.jsx` and its CSS stay parked; the tab, mobile column and request shortcut buttons are removed from the visible shell until payment work resumes. |
+
+Tests: new cases in `tests/test_orders.py`. Suite is 215 tests.
 
 ## What changed
 
@@ -330,8 +380,8 @@ is proxied by Cloudflare — a `*.vercel.app` hostname cannot be.
   in `localStorage`. User text is rendered through React, which escapes it.
 - Photos are generated names only (`uuid4().hex[:10] + ".jpg"`); a request can
   never choose one.
-- Every fix above has a test; the suite is 82 tests and runs without network or
-  model downloads.
+- Every fix above has a test; the suite was 82 tests at that pass and is 211
+  today, and runs without network or model downloads.
 
 ## Not verified here
 
@@ -343,14 +393,20 @@ is proxied by Cloudflare — a `*.vercel.app` hostname cannot be.
 
 ## Before a real launch
 
-1. **Authentication.** Sessions or signed tokens on the write routes; listings
-   owned by the contractor who created them. This is the blocker.
-2. **Shared rate limiting.** Redis (or the host's gateway) so the limit survives
-   a restart and covers every instance.
+1. **Authentication.** Done in Rounds 2, 3 and 6: JWT sessions, ownership checks,
+   password reset, email verification tokens, session revocation. Email
+   verification is still optional before listing/requesting (finding 50).
+2. **Shared rate limiting.** Done for Postgres mode in Round 8 (`DbWindow`);
+   JSON mode is still per-process. A gateway/CDN rule remains the outer ceiling.
 3. **SRI or self-hosting** for Cesium and the fonts; promote the report-only CSP
-   (see [`CLOUDFLARE.md`](CLOUDFLARE.md)) to enforcing.
-4. **Pinned dependencies** and an audit in CI.
+   (see [`CLOUDFLARE.md`](CLOUDFLARE.md)) to enforcing. **Still open.**
+4. **Pinned dependencies** and a vulnerability audit in CI (`pip-audit` /
+   `npm audit`). CI now runs tests and build; deps are still ranges. **Still open.**
 5. **Object storage** for photos with signed URLs once volume grows, so the API
-   is not the image server.
-6. **Real tables** before more than one writer exists — a data-integrity issue
-   that becomes a security issue the moment two contractors share a site.
+   is not the image server. **Still open.**
+6. **Real tables** before heavy multi-instance write load. Round 8's row lock
+   removes the lost-update race for light traffic; splitting the JSONB row into
+   proper tables is still the right next step at scale.
+7. **Backups and monitoring.** `scripts/backup.py` and request logs exist
+   (`docs/OPERATIONS.md`); scheduling, off-site copies and alerting are host
+   tasks. Run one Postgres restore drill before launch.

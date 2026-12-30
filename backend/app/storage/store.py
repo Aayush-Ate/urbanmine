@@ -5,10 +5,12 @@ The rest of the app only calls load_db() and save_db(), so it does not care
 which one is active.
 
 The Postgres shape is one JSONB row. That keeps the MVP simple and means the
-same dict goes in and comes out. It is not built for heavy write traffic:
-two workers saving at the same moment can overwrite each other. For a real
-launch, split listings and requests into proper tables and update rows by id.
+same dict goes in and comes out. Writes take a row lock for the whole
+`with db_lock:` block (see `_PgRowLock`), so two instances can no longer load
+the same snapshot and overwrite each other under light traffic. Heavy write
+traffic still wants proper tables and row-level updates.
 """
+import contextvars
 import json
 import os
 import re
@@ -27,10 +29,15 @@ UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
 DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
 
 # Routes do load_db() -> mutate -> save_db() as separate calls, and FastAPI
-# runs sync routes in parallel worker threads. Without a lock, two writes at
-# once both load the old snapshot and the second save erases the first change.
-# In-process only: two Postgres-backed instances still need real transactions.
+# runs sync routes in parallel worker threads. In JSON mode one RLock serialises
+# them inside this process. In Postgres mode db_lock is a row-locked transaction
+# (see _PgRowLock) so two instances serialise on the state row instead.
 db_lock = threading.RLock()
+
+# The transaction currently open on this thread/context, when db_lock is
+# _PgRowLock, plus a per-context stack so nested blocks do not reuse state.
+_active_tx = contextvars.ContextVar("urbanmine_db_tx", default=None)
+_tx_stack = contextvars.ContextVar("urbanmine_db_tx_stack", default=None)
 
 CREATE_TABLE = """
 CREATE TABLE IF NOT EXISTS urbanmine_state (
@@ -50,7 +57,7 @@ CREATE TABLE IF NOT EXISTS urbanmine_images (
 """
 
 
-def _pg_connect():
+def _pg_connect(autocommit=True):
     # one short connection per call. Neon likes this and there is no pool to leak.
     try:
         import psycopg
@@ -59,7 +66,77 @@ def _pg_connect():
             "DATABASE_URL is set but psycopg is missing. "
             "Run: pip install 'psycopg[binary]'"
         )
-    return psycopg.connect(DATABASE_URL, autocommit=True)
+    return psycopg.connect(DATABASE_URL, autocommit=autocommit)
+
+
+class _PgRowLock:
+    """`with db_lock:` as one row-locked transaction against the state row.
+
+    SELECT ... FOR UPDATE serialises writers across every backend instance, so
+    a route's load -> mutate -> save cannot lose another instance's change.
+    State lives in a per-context stack, so two worker threads never share a
+    connection and nested use reuses the open transaction instead of
+    deadlocking on the same row with a second connection.
+    """
+
+    def __enter__(self):
+        stack = _tx_stack.get()
+        if stack is None:
+            stack = []
+            _tx_stack.set(stack)
+        if stack:
+            frame = stack[-1]
+            frame["tx"]["depth"] += 1
+            stack.append({"nested": True, "tx": frame["tx"]})
+            return self
+        conn = _pg_connect(autocommit=False)
+        try:
+            conn.execute(CREATE_TABLE)
+            # Create the row if missing before locking it; ON CONFLICT leaves
+            # an existing state untouched.
+            conn.execute(
+                "INSERT INTO urbanmine_state (id, data) VALUES (1, '{}'::jsonb) "
+                "ON CONFLICT (id) DO NOTHING"
+            )
+            row = conn.execute(
+                "SELECT data FROM urbanmine_state WHERE id = 1 FOR UPDATE"
+            ).fetchone()
+            raw = row[0] if row else {}
+            if not isinstance(raw, dict):
+                raw = json.loads(raw)
+            tx = {"conn": conn, "db": _normalize_db(raw), "saved": False, "depth": 1}
+            token = _active_tx.set(tx)
+            stack.append({"nested": False, "tx": tx, "conn": conn, "token": token})
+            return self
+        except BaseException:
+            conn.close()
+            raise
+
+    def __exit__(self, exc_type, exc, tb):
+        stack = _tx_stack.get()
+        if not stack:
+            return False
+        frame = stack.pop()
+        tx = frame["tx"]
+        if frame["nested"]:
+            tx["depth"] -= 1
+            return False
+        try:
+            if exc_type is None:
+                frame["conn"].commit()
+            else:
+                frame["conn"].rollback()
+        finally:
+            try:
+                _active_tx.reset(frame["token"])
+            except (ValueError, LookupError):
+                pass
+            frame["conn"].close()
+        return False
+
+
+if DATABASE_URL:
+    db_lock = _PgRowLock()
 
 
 def _normalize_db(db):
@@ -72,6 +149,10 @@ def _normalize_db(db):
 
 
 def load_db():
+    tx = _active_tx.get()
+    if tx is not None:
+        # Inside a Postgres db_lock block, use the row-locked snapshot.
+        return tx["db"]
     if DATABASE_URL:
         with _pg_connect() as conn:
             conn.execute(CREATE_TABLE)
@@ -90,6 +171,17 @@ def load_db():
 
 
 def save_db(db):
+    tx = _active_tx.get()
+    if tx is not None:
+        from psycopg.types.json import Jsonb
+        tx["conn"].execute(
+            "INSERT INTO urbanmine_state (id, data) VALUES (1, %s) "
+            "ON CONFLICT (id) DO UPDATE SET data = EXCLUDED.data, updated_at = now()",
+            (Jsonb(db),),
+        )
+        tx["db"] = db
+        tx["saved"] = True
+        return
     if DATABASE_URL:
         from psycopg.types.json import Jsonb
         with _pg_connect() as conn:

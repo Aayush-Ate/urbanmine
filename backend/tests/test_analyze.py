@@ -42,12 +42,11 @@ class TestAnalyze(unittest.TestCase):
 
     def _post_photo(self, extra=None, debug=False):
         data = {"lat": "12.9716", "lng": "77.5946", "address": "Bengaluru"}
-        if debug:
-            data["debug"] = "true"
         if extra:
             data.update(extra)
         files = {"file": ("photo.jpg", io.BytesIO(make_photo_bytes()), "image/jpeg")}
-        return self.client.post("/api/analyze", data=data, files=files)
+        url = "/api/analyze?debug=1" if debug else "/api/analyze"
+        return self.client.post(url, data=data, files=files)
 
     @mock.patch("app.main.detect_materials")
     def test_analyze_returns_5_values(self, mock_detect):
@@ -76,6 +75,15 @@ class TestAnalyze(unittest.TestCase):
         j = r.json()
         self.assertIn("debug", j)
         self.assertEqual(j["debug"]["clip_frame_p"], 0.9)
+
+    @mock.patch("app.main.detect_materials")
+    def test_debug_form_field_alone_is_ignored(self, mock_detect):
+        # it is a query flag so the Cloudflare edge rule can block it
+        mock_detect.return_value = ([], "visual", [], False,
+                                    {"checked": 0, "rejected": 0, "kept": 0})
+        r = self._post_photo(extra={"debug": "true"})
+        self.assertEqual(r.status_code, 200)
+        self.assertNotIn("debug", r.json())
 
     @mock.patch("app.main.detect_materials")
     def test_rejected_photo_has_model_field(self, mock_detect):

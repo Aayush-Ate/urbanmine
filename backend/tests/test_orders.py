@@ -406,6 +406,69 @@ class TestOrderLifecycle(OrdersBase):
         self.assertEqual(still.status_code, 200)
         self.assertEqual(still.json()["total_paise"], 28000)
 
+    def test_deleting_a_listing_cancels_its_unpaid_order(self):
+        _, order = self._make_order(quantity=40)
+        self.assertEqual(self.client.delete(f"/api/listings/{self.listing['id']}",
+                                            headers=self._headers(self.seller_token)).status_code, 200)
+        kept = self.client.get(f"/api/orders/{order['id']}",
+                               headers=self._headers(self.buyer_token)).json()
+        self.assertEqual(kept["status"], "cancelled")
+        late = self.client.post(f"/api/orders/{order['id']}/pay",
+                                json={"reference": "UTR453020202"},
+                                headers=self._headers(self.buyer_token))
+        self.assertEqual(late.status_code, 409)
+
+    def test_deleting_buyer_account_cancels_paid_waiting_order_and_returns_stock(self):
+        listing = self.client.post("/api/listings", json={
+            "material": "Doors", "quantity": 4, "price_per_unit": 500, "title": "Doors — 4",
+        }, headers=self._headers(self.seller_token)).json()
+        _, order = self._make_order(quantity=4, listing_id=listing["id"])
+        self.assertEqual(self.client.get(f"/api/listings/{listing['id']}").json()["status"], "sold")
+        gone = self.client.request("DELETE", "/api/auth/me", json={"password": "password123"},
+                                   headers=self._headers(self.buyer_token))
+        self.assertEqual(gone.status_code, 200)
+        kept = self.client.get(f"/api/orders/{order['id']}",
+                               headers=self._headers(self.seller_token)).json()
+        self.assertEqual(kept["status"], "cancelled")
+        restored = self.client.get(f"/api/listings/{listing['id']}").json()
+        self.assertEqual(restored["status"], "active")
+        self.assertEqual(restored["quantity"], 4)
+
+    def test_deleting_seller_account_cancels_the_unpaid_order(self):
+        token, _ = self._register("Seller Two", "seller2@example.com")
+        listing = self.client.post("/api/listings", json={
+            "material": "Wood", "quantity": 10, "price_per_unit": 5, "title": "Wood — 10",
+        }, headers=self._headers(token)).json()
+        req = self.client.post("/api/requests", json={
+            "listing_id": listing["id"], "quantity": 10,
+        }, headers=self._headers(self.buyer_token)).json()
+        accepted = self.client.patch(f"/api/requests/{req['id']}", json={"status": "accepted"},
+                                     headers=self._headers(token)).json()
+        deleted = self.client.request("DELETE", "/api/auth/me", json={"password": "password123"},
+                                      headers=self._headers(token))
+        self.assertEqual(deleted.status_code, 200)
+        kept = self.client.get(f"/api/orders/{accepted['order_id']}",
+                               headers=self._headers(self.buyer_token)).json()
+        self.assertEqual(kept["status"], "cancelled")
+
+    def test_reactivating_a_fully_sold_listing_needs_a_quantity(self):
+        listing = self.client.post("/api/listings", json={
+            "material": "Doors", "quantity": 4, "price_per_unit": 500, "title": "Doors — 4",
+        }, headers=self._headers(self.seller_token)).json()
+        self._make_order(quantity=4, listing_id=listing["id"])
+        sold = self.client.get(f"/api/listings/{listing['id']}").json()
+        self.assertEqual(sold["status"], "sold")
+        self.assertEqual(sold["quantity"], 0)
+        blank = self.client.patch(f"/api/listings/{listing['id']}", json={"status": "active"},
+                                  headers=self._headers(self.seller_token))
+        self.assertEqual(blank.status_code, 400)
+        restored = self.client.patch(f"/api/listings/{listing['id']}",
+                                     json={"status": "active", "quantity": 2},
+                                     headers=self._headers(self.seller_token))
+        self.assertEqual(restored.status_code, 200)
+        self.assertEqual(restored.json()["status"], "active")
+        self.assertEqual(restored.json()["quantity"], 2)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -16,6 +16,9 @@ backend/uploads/
 # Logs
 *.log
 
+# Local backups written by scripts/backup.py
+backups/
+
 # Secrets (see frontend/.env.example for the template)
 .env
 .env.local

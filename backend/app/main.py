@@ -19,6 +19,12 @@ try:
 except ImportError:
     pass
 
+if os.getenv("LOG_LEVEL"):
+    logging.basicConfig(
+        level=os.getenv("LOG_LEVEL", "INFO").upper(),
+        format="%(asctime)s %(levelname)s %(name)s %(message)s",
+    )
+
 from fastapi import (
     BackgroundTasks, Depends, FastAPI, File, Form, HTTPException, Query, Request, Response,
     UploadFile,
@@ -54,7 +60,8 @@ from app.core.orders import (
     order_for_request, payment_details, reference_in_use, refund_order, reject_payment,
     release_order_stock, submit_payment,
 )
-from app.core.ratelimit import SlidingWindow, client_ip
+from app.core.ratelimit import SlidingWindow, client_ip, make_window
+from app.core.reqlog import RequestLogMiddleware
 from app.core.scoring import haversine_km, match_score
 from app.core.search import matches_query
 from app.schemas import (
@@ -84,26 +91,27 @@ UPLOAD_FID = re.compile(r"[A-Za-z0-9]{1,40}\.jpg")
 # decodes the pixels.
 MAX_IMAGE_PIXELS = 50_000_000
 
-# One browser must not be able to queue twenty analyses. Per instance and in
-# memory: enough for a demo, not a defence against a distributed attack.
-ANALYZE_LIMIT = SlidingWindow(limit=int(os.getenv("ANALYZE_PER_MINUTE", "20")), window_s=60)
+# One browser must not be able to queue twenty analyses. In Postgres mode the
+# bucket lives in the shared store row, so every instance enforces one limit;
+# in JSON mode it is in memory for this process.
+ANALYZE_LIMIT = make_window(limit=int(os.getenv("ANALYZE_PER_MINUTE", "20")), window_s=60)
 
 # Login was unlimited, so a script could try passwords as fast as the socket
 # allowed. Ten tries per address and account in five minutes is slow enough to
 # make guessing pointless and fast enough that a person who mistyped is fine.
-LOGIN_LIMIT = SlidingWindow(limit=int(os.getenv("LOGIN_PER_5_MIN", "10")), window_s=300)
+LOGIN_LIMIT = make_window(limit=int(os.getenv("LOGIN_PER_5_MIN", "10")), window_s=300)
 
 # Sign-up costs one PBKDF2 hash and appends a user; unlimited, it is a cheap
 # way to burn CPU and fill the users list. Two hundred per address in five
 # minutes still stops a loop while leaving shared/NAT addresses and test
 # suites well under the cap.
-REGISTER_LIMIT = SlidingWindow(limit=int(os.getenv("REGISTER_PER_5_MIN", "200")), window_s=300)
+REGISTER_LIMIT = make_window(limit=int(os.getenv("REGISTER_PER_5_MIN", "200")), window_s=300)
 
 # Reset, verification and resend emails cost SMTP quota and can pester an inbox.
-EMAIL_LIMIT = SlidingWindow(limit=int(os.getenv("EMAIL_PER_5_MIN", "30")), window_s=300)
+EMAIL_LIMIT = make_window(limit=int(os.getenv("EMAIL_PER_5_MIN", "30")), window_s=300)
 
 # Reports are rows in the same document; a cap stops one account flooding it.
-REPORT_LIMIT = SlidingWindow(limit=int(os.getenv("REPORTS_PER_HOUR", "20")), window_s=3600)
+REPORT_LIMIT = make_window(limit=int(os.getenv("REPORTS_PER_HOUR", "20")), window_s=3600)
 
 # How long an accepted request's order waits for payment before the reserved
 # quantity goes back to the listing. 24 hours by default; 0 disables expiry.
@@ -158,6 +166,10 @@ async def security_headers(request: Request, call_next):
     if https:
         response.headers.setdefault("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
     return response
+
+
+# Access log + X-Request-ID; enabled text at INFO, quiet unless LOG_LEVEL is set.
+app.add_middleware(RequestLogMiddleware)
 
 # the marketplace starts empty. only real listings created by users are saved.
 # if the database is down, the app still starts and the error shows in the log
@@ -365,9 +377,17 @@ def delete_me(payload: AccountDelete, user: dict = Depends(get_current_user)):
         raise HTTPException(status_code=400, detail="Password is incorrect")
     uid = user["id"]
     with db_lock:
-        db = load_db()
+        db = _fresh_db()
         if not find_user(db, uid):
             raise HTTPException(status_code=401, detail="User not found")
+        # Unpaid orders on either side are called off and their reserved stock
+        # goes back before the user's listings disappear.
+        now = _now()
+        for order in db.get("orders", []):
+            if order.get("status") == "pending_payment" and (
+                    order.get("buyer_id") == uid or order.get("seller_id") == uid):
+                cancel_order(order, uid, now)
+                release_order_stock(db, order)
         owned = {l["id"] for l in db["listings"] if l.get("owner_id") == uid}
         db["listings"] = [l for l in db["listings"] if l.get("owner_id") != uid]
         db["requests"] = [
@@ -409,7 +429,11 @@ def _now():
 
 
 def _fresh_db():
-    """Load the store and sweep expired listings and unpaid orders. Hold db_lock."""
+    """Load the store and sweep expired listings and unpaid orders.
+
+    Must be called inside `with db_lock:`, which is a row-locked transaction in
+    Postgres mode, so the sweep and the route's writes commit together.
+    """
     db = load_db()
     now = _now()
     listings_changed = expire_listings(db, now, LISTING_TTL_DAYS)
@@ -458,7 +482,9 @@ async def analyze(request: Request, background: BackgroundTasks,
                   lat: Optional[float] = Form(None, ge=-90, le=90),
                   lng: Optional[float] = Form(None, ge=-180, le=180),
                   address: str = Form("", max_length=300),
-                  debug: bool = Form(False)):
+                  # Query flag, not a form field, so the Cloudflare rule that
+                  # blocks ?debug=1 at the edge also blocks this surface.
+                  debug: bool = Query(False)):
     # This is the one route that can cost money and minutes, so it is limited.
     # Behind a proxy we trust (TRUST_PROXY_HEADERS=1) the socket peer is the
     # proxy, so the key comes from the address header instead — otherwise every
@@ -690,7 +716,16 @@ def patch_listing(lid: str, p: ListingPatch, user: dict = Depends(get_current_us
                 if l.get("owner_id") != user["id"]:
                     raise HTTPException(status_code=403, detail="Only the listing owner can edit it")
                 # p.model_dump(exclude_none=True) gives only the fields user sent
-                for k, v in p.model_dump(exclude_none=True).items():
+                changes = p.model_dump(exclude_none=True)
+                # a fully accepted lot sits at quantity 0; reactivating it blank
+                # would put a 0-unit listing back on the marketplace
+                if (changes.get("status") == "active" and "quantity" not in changes
+                        and float(l.get("quantity", 0) or 0) <= 0):
+                    raise HTTPException(
+                        status_code=400,
+                        detail="Set a quantity above zero before reactivating this listing",
+                    )
+                for k, v in changes.items():
                     l[k] = v
                 # switching back to active is also how an owner renews an old listing
                 if p.status == "active":
@@ -710,6 +745,13 @@ def delete_listing(lid: str, user: dict = Depends(get_current_user)):
             raise HTTPException(status_code=404, detail="listing not found")
         if listing.get("owner_id") != user["id"]:
             raise HTTPException(status_code=403, detail="Only the listing owner can delete it")
+
+        # an unpaid order for a listing that is gone can never be completed;
+        # cancel it so the buyer does not pay for a deleted lot
+        now = _now()
+        for order in db.get("orders", []):
+            if order.get("listing_id") == lid and order.get("status") == "pending_payment":
+                cancel_order(order, user["id"], now)
 
         db["listings"] = [l for l in db["listings"] if l["id"] != lid]
         # Pending requests for a deleted listing can never be answered; answered
