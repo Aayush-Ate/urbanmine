@@ -65,7 +65,7 @@ python -m pytest -q                           # 219 tests, all stdlib‑only; VL
 
 ### Docker
 
-If you have Docker and do not want to install any weights locally:
+If you have Docker and do not want to install the Python dependencies locally:
 
 ```bash
 docker build -t urbanmine-api backend
@@ -125,7 +125,7 @@ urbanmine/
 │   ├── requirements.txt     still lists torch/ultralytics/transformers for the
 │   │                            legacy path; VLM‑only runs on requirements‑slim.txt
 │   ├── requirements-slim.txt  torch‑free runtime deps (fastapi, uvicorn, etc.)
-│   ├── Dockerfile           slim (no weights), ~655 MB container
+│   ├── Dockerfile           slim (no weights), ~84 MB container
 │   ├── Dockerfile.full      heavy (weights included), for occasional local testing
 │   ├── .env.example
 │   └── vercel.json          framework: container
@@ -240,20 +240,23 @@ Frontend on Vercel, backend on Vercel container runtime, database on Neon. The
 frontend is the only public URL; its `vercel.json` rewrites `/api` and
 `/uploads` to the backend alias, so the browser never makes a cross-origin call.
 
-Every command, the aliases, and the traps (the alias does not follow new
-deployments, Hobby caps the body at 4.5MB, the container cold-start loads
-weights) are in [`docs/DEPLOY.md`](docs/DEPLOY.md).
+Every command, the aliases, the env variables and the traps (the alias does not
+follow new deployments, Hobby caps the body at 4.5MB, Vercel needs
+`TRUST_PROXY_HEADERS=1`) are in [`docs/DEPLOY.md`](docs/DEPLOY.md). Backups,
+logs and CI are in [`docs/OPERATIONS.md`](docs/OPERATIONS.md).
 
 ### Production state (as of this repo)
 
-- **Backend**: `backend-delta-green-77` — `vlm:gemini-3.5-flash-lite`, Postgres store,
-  health `{"status":"ok","store":"postgres","ai":"vlm:gemini-3.5-flash-lite","listings":1,"requests":1}`
-- **Frontend**: `fullstackproject-app` — aliased to `fullstackproject-pearl` and
-  `fullstackproject-app.vercel.app`; bundle serves 4 amber‑recoloured unDraw SVGs;
-  sign‑in modal works with JWT routes (register→login→me); 4‑corner measure tool
-  verified in‑browser (4 corners, length 0.10 m, width 0.04 m; 2‑tap 2.67 mm/px)
-- **Old aayush‑ate deployments**: two 28‑day‑old deployments removed; two 2‑hour‑old
-  ones remain under the account.
+- **Backend**: `backend-delta-green-77` — slim container, hosted vision model
+  (`vlm:gemini-3.5-flash-lite` by default), Postgres store with row-locked writes.
+  `GET /api/health` returns `status`, `store`, `ai`, `listings` and `requests`.
+- **Frontend**: `fullstackproject-app` (alias for the current frontend project);
+  four tabs — Upload + AI, Marketplace, Smart Match, Requests — plus account
+  profile, password reset and listing report modals. Cesium loads with SRI hashes;
+  CSP is report-only.
+- **Deploy notes**: local commits only reach a GitHub-connected Vercel build after
+  `git push origin main`; `vercel deploy` uploads the local folder directly.
+  Run the checks in `docs/DEPLOY.md` §4 after every deploy.
 
 ## Sharing while the backend is local
 
@@ -274,7 +277,7 @@ be revived. So: demo on localhost, publish only when explicitly asked.
 |---|---|
 | `connection refused :8000` | Backend is not running. Check terminal 1, and that the interpreter has the requirements. |
 | `Analysis failed` | Backend down, or the file is over 25MB. Read the backend log. |
-| First photo is slow | Normal. The weights are loading (only on the heavy Docker path). Later photos are seconds. |
+| First photo is slow | Normal on a cold container: the hosted model round trip (~1-3s), or a timeout if the key/quota is missing. |
 | `No GPS tag` | Screenshots and downloads have no EXIF. Use search, a preset, device GPS, or tap the map. |
 | Globe is dark | The Cesium CDN did not load. The pickers still work. |
 | Port busy | `lsof -ti:5173 \| xargs kill`, same for 8000. |

@@ -6,18 +6,21 @@
 | Backend | Vercel Container Runtime | free on Hobby, with Active CPU limits |
 | Database | Neon Postgres, Singapore | free tier |
 | Photos | Postgres `BYTEA`, with disk as a cache | included |
+| Vision | Hosted Gemini model (`VLM_API_KEY` / `GEMINI_API_KEY`) | key's quota |
 
-Why a container at all: the backend loads torch, ultralytics, transformers and
-about 150MB of model weights. That does not fit in a normal JavaScript serverless
-function. Vercel's Container Runtime runs the Dockerfile with 2GB RAM and 300s per
-request on Hobby, so the same image that runs on your laptop runs there. The
-reasoning, and what it costs, is in [`DECISIONS.md`](DECISIONS.md).
+The backend is a small Python 3.12-slim container (`backend/Dockerfile`). It does
+not install torch, ultralytics, transformers or CLIP: one hosted multimodal call
+reads the photo (`app/ai/vlm.py`), so the image is around 84 MB and cold starts
+are quick. The old heavy path (`requirements.txt`, `Dockerfile.full`) is kept for
+local weight experiments only. Reasoning is in [`DECISIONS.md`](DECISIONS.md) and
+[`AI.md`](AI.md).
 
 ## 1. Database
 
 The Neon project is `urbanmine`, in Singapore. Its pooled connection string lives
-in `backend/.env`, which is gitignored. The host contains `-pooler`, so concurrent
-API requests go through PgBouncer instead of opening direct Postgres connections.
+in `backend/.env`, which is gitignored. The hosted URL contains `-pooler`, so
+concurrent API requests go through PgBouncer instead of opening direct Postgres
+connections.
 
 To use it locally:
 
@@ -46,9 +49,11 @@ CREATE TABLE IF NOT EXISTS urbanmine_images (
 );
 ```
 
-One JSONB row holds the whole app state. That is fine for a demo. If two workers
-write at the same moment, the last write wins. Split listings and requests into
-real tables before that matters.
+One JSONB row holds the whole app state. In Postgres mode `with db_lock:` runs as
+a row-locked transaction (`SELECT ... FOR UPDATE` on that row), so two instances
+cannot silently overwrite each other, and the shared rate-limit buckets live in
+the same row. The JSONB row is still the MVP shape: split listings, requests and
+users into real tables when write volume or team size grows.
 
 This is plain Postgres 17, not PostGIS. UrbanMine does distance maths in
 `app/core/scoring.py` with haversine, so no spatial extension is needed. Enable
@@ -66,29 +71,37 @@ First time:
 cd backend
 vercel link --yes
 vercel env add PORT production --value 7860 --no-sensitive
-# paste the pooled Neon URL when prompted
 vercel env add DATABASE_URL production --sensitive
+vercel env add JWT_SECRET production --sensitive
+vercel env add VLM_API_KEY production --sensitive
+# Vercel's edge overwrites X-Forwarded-For, so the app may trust it there.
+vercel env add TRUST_PROXY_HEADERS production --value 1 --no-sensitive
 vercel deploy --prod --yes
 ```
 
-After that, one command redeploys:
+Environment variables that matter in production:
+
+| Variable | Required | What it does |
+|---|---|---|
+| `DATABASE_URL` | yes | Neon pooled URL; without it the container falls back to a throwaway JSON file |
+| `JWT_SECRET` | yes | Long random string; without it every process invents a key and logins die on restart |
+| `VLM_API_KEY` or `GEMINI_API_KEY` | for analyze | Hosted vision model key; without it `/api/analyze` answers 503 `model: "unavailable"` |
+| `VLM_MODEL` | no | Defaults to `gemini-3.5-flash-lite` |
+| `TRUST_PROXY_HEADERS` | on Vercel: `1` | Lets the rate limiter read the edge-supplied client IP; never set on a directly reachable port |
+| `UPLOAD_DIR` | no | Dockerfile sets `/tmp/uploads`; disk is only a cache, Postgres `BYTEA` is the durable copy |
+| `SMTP_HOST`, `SMTP_PORT`, `SMTP_FROM`, `SMTP_USER`, `SMTP_PASSWORD`, `SMTP_STARTTLS` | no | Password reset and verification emails; without SMTP the event is logged and skipped |
+| `ADMIN_EMAILS` | no | Comma-separated emails allowed to read/resolve listing reports; empty means no admin. With SMTP set, the admin email must be verified |
+| `ALLOWED_ORIGINS` | no | Defaults to `*`; the production frontend calls `/api` same-origin through its rewrite |
+| `LOG_LEVEL` | no | Set `INFO` for one access-log line per request with `X-Request-ID` |
+| `ANALYZE_PER_MINUTE`, `LOGIN_PER_5_MIN`, `REGISTER_PER_5_MIN`, `EMAIL_PER_5_MIN`, `REPORTS_PER_HOUR` | no | Per-client limits; in Postgres mode the buckets are shared across instances |
+| `LISTING_TTL_DAYS`, `ORDER_PAYMENT_TTL_MIN`, `ORPHAN_UPLOAD_HOURS` | no | Listing expiry (30d), order hold window (24h), orphan upload sweep (24h) |
+
+After the first deploy, redeploy from the repo:
 
 ```bash
 cd backend
 vercel deploy --prod --yes
 ```
-
-The first build takes longer than four minutes now. The Dockerfile downloads the
-`yolov8n`, YOLOE and CLIP weights at build time, so cold starts do not fetch them.
-YOLOE also drags in `mobileclip_blt.ts`, its 572MB prompt encoder — that is the
-bulk of the added size and the bulk of the added build time. The build runs
-`set_classes()` once as a check, so a broken weight fails the build instead of
-quietly serving without an open-vocab model. `clip-anytorch` stays in
-`requirements.txt` only for the YOLO-World revert path (`WORLD_MODEL_PATH`).
-
-The app module inside the image is `app.main:app`, because `backend/` is copied to
-`/app` and the package sits at `/app/app/`. The local command and the container
-command are the same path, which is worth keeping that way.
 
 The production alias looks like:
 
@@ -97,29 +110,29 @@ https://backend-delta-green-77.vercel.app
 ```
 
 The deployment URL (`backend-<hash>-...vercel.app`) is protected by Vercel
-Authentication. Use the alias for public API calls.
-
-Check it:
+Authentication. Use the alias for public API calls. Check it:
 
 ```bash
 curl https://backend-delta-green-77.vercel.app/api/health
-# {"status":"ok","yolo":true,"world":true,"store":"postgres","listings":6}
+# {"status":"ok","store":"postgres","ai":"vlm:gemini-3.5-flash-lite","listings":N,"requests":M}
 ```
 
-`yolo` and `world` describe the instance that answered. Vercel can scale to zero
-and start a fresh container for the next request, so a health check on a cold
-instance can show `false` even though the previous analyze used both models. The
-`model` field on an analyze response is the reliable answer for that request.
+`ai` is `vlm:<model>` when a hosted key is configured, or `none` otherwise. Vercel
+can scale to zero and start a fresh container for the next request; the first
+photo on a new instance waits on the hosted model (seconds, capped by
+`VLM_TIMEOUT_S`, default 30s). The model answer is cached in memory for repeated
+identical photos in `app/ai/cache.py`.
 
-Vercel Hobby caps the request body at 4.5MB. The frontend already shrinks photos to
-a 1600px JPEG before upload, which stays well under that. A very large or unusual
-file can still get a 413; resize it or raise the limit on a paid plan.
+Vercel Hobby caps the request body at 4.5MB. The frontend already shrinks photos
+to a 1600px JPEG before upload, and the backend also refuses an over-cap `/api`
+body with a 413 before parsing (`app/core/bodycap.py`). A very large or unusual
+file can still be refused; resize it or raise the limit on a paid plan.
 
 ## 3. Frontend on Vercel
 
 This is React + Vite, not Next.js. The variable is `VITE_API_BASE`, not
-`NEXT_PUBLIC_API_URL`. The analyze call is wired in `App.jsx` as
-`POST /api/analyze` with a multipart `file`.
+`NEXT_PUBLIC_API_URL`. The analyze call is `POST /api/analyze` with a multipart
+`file`.
 
 The frontend is the only public URL. `frontend/vercel.json` rewrites `/api/*` and
 `/uploads/*` to the backend alias, so the browser calls the same origin and CORS
@@ -138,8 +151,11 @@ never enters the picture:
 ]
 ```
 
-Listings save the uploaded photo URL and the detected box, so buyers see the same
-object crop on the Marketplace card.
+`frontend/index.html` loads Cesium 1.119.0 from jsDelivr with SHA-384 SRI hashes
+and `crossorigin="anonymous"`; Google Fonts are still external. The response
+headers in `frontend/vercel.json` include a **report-only** CSP (watch the
+console before promoting it to enforcing), `X-Content-Type-Options`,
+`Referrer-Policy`, `Permissions-Policy`, `X-Frame-Options` and COOP.
 
 Build without `VITE_API_BASE`. It defaults to an empty string, which makes every
 fetch relative:
@@ -157,10 +173,7 @@ https://fullstackproject-app.vercel.app
 ```
 
 `fullstackproject.vercel.app` was already taken, so the public alias has the `-app`
-suffix. The project's default URL
-(`frontend-beta-eight-0lk6qa024w.vercel.app`) keeps changing with deploys and is
-not the link to share. After every production deploy, point the alias at the new
-deployment:
+suffix. After every production deploy, point the alias at the new deployment:
 
 ```bash
 vercel alias set <deployment-url> fullstackproject-app.vercel.app
@@ -170,9 +183,8 @@ The alias does not follow new deployments by itself. Use the deployment URL
 printed by `vercel deploy` (or `--json` and read `.deployment.url`). Skipping this
 step leaves the old build live at the public URL.
 
-The project has Vercel Authentication turned off (`ssoProtection: null`). Without
-that, the alias answers with a 302 to the Vercel login page even though the
-deployment is fine. Check it with:
+The project has Vercel Authentication turned off (`ssoProtection: null`). Check
+it with:
 
 ```bash
 vercel project protection fullstackproject
@@ -181,63 +193,75 @@ vercel project protection fullstackproject
 If the backend alias changes, update the rewrite and redeploy. The frontend URL
 stays the same.
 
+### GitHub vs local deploy
+
+If the Vercel project is connected to GitHub, Vercel builds from the repository's
+`main` branch — commits must be pushed to GitHub first. If you deploy with the
+`vercel deploy` commands above, Vercel uploads the local folder directly and a
+push is not required. Local commits do not reach GitHub until `git push origin main`.
+
 ## 4. Check the live app
 
 ```bash
 curl https://fullstackproject-app.vercel.app/api/health
-# {"status":"ok","yolo":true,"world":true,"store":"postgres","listings":6}
+# {"status":"ok","store":"postgres","ai":"vlm:gemini-3.5-flash-lite","listings":N,"requests":M}
 ```
 
 Open that same frontend URL and upload a photo. A real demolition photo should
-return detections and a listing draft. A bedsheet, person, or food photo should
-come back with `is_construction_site: false` and no listings. Add `?debug=1` to
-the analyze request to see the raw boxes and the CLIP scores.
+return detections and a listing draft. A bedsheet, person or food photo should
+come back with `is_construction_site: false` and no listings. `?debug=1` on the
+analyze URL returns the internal detection state locally; the Cloudflare edge
+rule blocks that query in production once the domain is proxied.
 
-The backend alias still works directly for debugging, but users only need the
-frontend URL.
-
-The first analyze request on a cold container loads the weights and can take
-30-60s. Later requests on the same warm instance are much faster.
+The live frontend has four tabs: Upload + AI, Marketplace, Smart Match, Requests.
+Account profile, password reset and reports live in the topbar/marketplace
+modals. The payments tab was dropped for now; the order/UPI endpoints remain
+available in the API.
 
 ## 5. Photos
 
 `UPLOAD_DIR` defaults to `backend/uploads`. The Dockerfile sets it to
-`/tmp/uploads` because Vercel, Spaces, Render, and Fly disks are ephemeral.
+`/tmp/uploads` because Vercel, Spaces, Render and Fly disks are ephemeral.
 
-That is why photos are also written into Postgres: `save_image` stores the bytes
-in `urbanmine_images`, and `GET /uploads/{fid}` serves the disk copy when it is
-warm and the database copy when it is not. A listing's photo therefore survives a
-restart, and only `DELETE /api/listings/{id}` removes it — and only when no other
-listing still points at the same file.
+Photos are also written into Postgres: `save_image` stores the bytes in
+`urbanmine_images`, and `GET /uploads/{fid}` serves the disk copy when it is warm
+and the database copy when it is not. A listing's photo therefore survives a
+restart, and only `DELETE /api/listings/{id}` removes it when no other listing
+points at the same file. Uploads that never became a listing are swept in the
+background after `ORPHAN_UPLOAD_HOURS` (default 24h) by `app/storage/cleanup.py`.
 
-If photo volume grows past a few GB, move to S3, Cloudflare R2, or Neon Object
-Storage and store the public URL. That is a `store.py` change, not a UI change.
+If photo volume grows past a few GB, move to S3, Cloudflare R2 or Neon Object
+Storage and store the public URL. That is a `store.py` change.
 
-## 6. Other hosts
+## 6. Backups and logs
+
+See [`OPERATIONS.md`](OPERATIONS.md) for backup/restore (`scripts/backup.py`),
+access logs (`LOG_LEVEL=INFO`, `X-Request-ID`), CI checks and the env checklist.
+Run one Postgres backup + restore drill before relying on it for real data.
+
+## 7. Other hosts
 
 Hugging Face Docker Spaces now require PRO ($9/month). `scripts/deploy-space.sh`
-still uploads a clean copy and writes the Space card into the staged build, but do
-not plan around a free Space.
+still uploads a clean copy and writes the Space card into the staged build.
 
-The options that do not charge monthly:
+Options that do not charge monthly:
 
-- Oracle Cloud Always Free: an ARM VM with enough RAM to run the Dockerfile. Truly
-  free if your account has the allowance, but you manage the VM, TLS, and
-  restarts.
-- Modal: new accounts get monthly free credits. It runs the same container
-  serverless. Cold starts are slower because the weights load on first use.
-- A local machine plus a Cloudflare tunnel: free, but the laptop must stay awake
-  and the tunnel dies when it closes.
-- Render free web service: 512MB, which is too small for YOLO-World and CLIP. The
-  Starter plan with 2GB is about $7/month. `render.yaml` is already set to
-  `standard` for that reason.
+- Oracle Cloud Always Free: an ARM VM with enough RAM to run the slim Dockerfile;
+  you manage the VM, TLS and restarts.
+- Modal: monthly free credits; runs the same container serverless.
+- A local machine plus a Cloudflare tunnel: free, but the laptop must stay awake.
+- Render: `render.yaml` is included (`standard` plan, health check `/api/health`,
+  `UPLOAD_DIR=/tmp/uploads`, `TRUST_PROXY_HEADERS=1`). The slim image now fits a
+  smaller instance than the old YOLO image did, so lower the plan if you prefer.
 
-## 7. Local JSON mode
+## 8. Local JSON mode
 
 With no `DATABASE_URL`, the app uses `backend/data.json` and `backend/uploads/`,
-same as before. Nothing else changes. The test suite uses this mode.
+same as before. The row-locked transactions and shared rate limits only apply in
+Postgres mode; JSON mode uses an in-process lock and in-memory buckets. Nothing
+else changes. The test suite uses this mode.
 
-## 8. Run the container locally
+## 9. Run the container locally
 
 ```bash
 docker build -t urbanmine-api backend
@@ -245,5 +269,5 @@ docker run --rm -p 8000:8000 -e PORT=8000 urbanmine-api
 ```
 
 The image listens on `PORT` and falls back to 7860, so the same build works on
-Vercel, Render, and a Space. Expect the first request to be slow: the weights are
-already in the image, but torch still has to load them.
+Vercel, Render and a Space. There are no weights to load in the slim image; the
+first analyze still waits on the hosted model.
