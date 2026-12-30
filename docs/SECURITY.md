@@ -113,6 +113,40 @@ with `TRUST_PROXY_HEADERS=1`. `render.yaml` sets it. Set the same variable on th
 Vercel backend project (its edge overwrites `X-Forwarded-For`); otherwise the
 limiter keys on the proxy's socket peer and every visitor shares one bucket.
 
+## Round 4 — 30 December 2026 (follow-up pass)
+
+Another pass over the HTTP surface, request parsing and write paths, after the
+Round 3 fixes. Same rules: in-process app, throwaway `data.json`, nothing sent to
+a deployed instance.
+
+| # | Severity | Finding | Status |
+|---|---|---|---|
+| 27 | Medium | FastAPI parses a multipart or JSON body **before** the route runs, so the route's own `MAX_UPLOAD_BYTES` read cap only limited what was copied, not what the server already accepted. An anonymous caller could stream a multi-gigabyte body at `/api/analyze` and have it spooled to disk. | **Fixed** — `app/core/bodycap.py` refuses an over-cap `/api` body before parsing (413); analyze gets 2x the upload cap so the route's own 200 + `error` reply still handles a merely oversized photo. |
+| 28 | Medium | Every write route did `load_db()` → mutate → `save_db()` as separate steps, and FastAPI runs sync routes in parallel worker threads. Two concurrent registrations (or an accept while a request is created) loaded the same snapshot and the second save erased the first change. | **Fixed** — `store.db_lock` serialises the read-modify-write in one process. Two Postgres-backed instances still need row locks/transactions (documented, open). |
+| 29 | Low | `GET /api/listings` accepted unbounded `q` and unchecked `lat`/`lng`/`max_distance_km` (`NaN`, negative radius, latitude 500). | **Fixed** — `Query` bounds; bad input is a 422. |
+| 30 | Low | A failed disk write in `/api/analyze` returned 500 even though the image is also stored in Postgres. | **Fixed** — the disk is treated as a warm cache; the durable copy is enough. |
+| 31 | Low | Deleting a listing checked photo reuse with a substring test, so `/uploads/xabc.jpg` kept `/uploads/abc.jpg` alive forever. | **Fixed** — file names are compared whole. |
+| 32 | Low | A whitespace-only `title` or `unit` was stored as-is on a listing. | **Fixed** — trimmed, with the generated title / catalog unit as fallback. |
+| 33 | Medium | Anonymous `/api/analyze` calls write a photo and thumbnail to durable storage, and nothing ever removes photos that never became a listing. | **Open** — needs a retention job (age-based GC of unreferenced uploads). |
+| 34 | Low | The `debug` flag on `/api/analyze` is a form field, so the Cloudflare rule matching `debug=1` in the query string does not block it. The payload is only provider/verification/site flags, but the surface is still unbounded. | **Open** — gate the field or remove it once nothing reads it. |
+
+**Body cap (`app/core/bodycap.py`).** Pure ASGI middleware; checks a declared
+`Content-Length` before reading, and also caps a streamed (chunked) body. `/api`
+JSON bodies default to 1 MB; `/api/analyze` allows 2 × `MAX_UPLOAD_BYTES` + 1 MB.
+Paths outside `/api` are untouched. Pinned by `tests/test_bodycap.py`.
+
+**Write lock (`app/storage/store.py`).** One `threading.RLock`. It covers every
+route that mutates `data["listings"]`, `data["requests"]` or `data["users"]`.
+Password hashing happens before the lock, so slow PBKDF2 does not block other
+writes. Pinned by `TestConcurrentWrites` in `tests/test_hardening.py`.
+
+**Query and form bounds (`app/main.py`, `app/schemas.py`).** `list_listings` query
+parameters are bounded (`q` ≤ 100 chars, `max_distance_km` 0 < d ≤ 20,000 km,
+lat/lng in range); `/api/analyze` form lat/lng/address are bounded too.
+
+Tests: `tests/test_bodycap.py`, plus new cases in `tests/test_security.py`,
+`tests/test_listing_delete.py`, `tests/test_hardening.py`. Suite is 136 tests.
+
 ## What changed
 
 **CORS (`backend/app/main.py`).** Credentials off, methods and headers pinned to

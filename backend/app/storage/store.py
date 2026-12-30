@@ -11,6 +11,7 @@ launch, split listings and requests into proper tables and update rows by id.
 """
 import json
 import os
+import threading
 import uuid
 from pathlib import Path
 
@@ -22,6 +23,12 @@ UPLOAD_DIR = Path(os.getenv("UPLOAD_DIR") or (BASE_DIR / "uploads"))
 UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
 
 DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
+
+# Routes do load_db() -> mutate -> save_db() as separate calls, and FastAPI
+# runs sync routes in parallel worker threads. Without a lock, two writes at
+# once both load the old snapshot and the second save erases the first change.
+# In-process only: two Postgres-backed instances still need real transactions.
+db_lock = threading.RLock()
 
 CREATE_TABLE = """
 CREATE TABLE IF NOT EXISTS urbanmine_state (

@@ -111,6 +111,30 @@ class TestListingValidation(unittest.TestCase):
         r = self.client.patch(f"/api/requests/{req['id']}", json={"status": "deleted"}, headers=self.headers)
         self.assertEqual(r.status_code, 422)
 
+    def test_blank_title_and_unit_fall_back_to_defaults(self):
+        r = self.client.post("/api/listings",
+                             json={"material": "Wood", "quantity": 5,
+                                   "title": "   ", "unit": "  "},
+                             headers=self.headers)
+        self.assertEqual(r.status_code, 200)
+        self.assertTrue(r.json()["title"].startswith("Wood"))
+        self.assertEqual(r.json()["unit"], "sq ft")
+
+
+class TestListingQueryBounds(unittest.TestCase):
+    def setUp(self):
+        from app import main
+        self.client = TestClient(main.app)
+
+    def test_out_of_range_coordinates_are_refused(self):
+        self.assertEqual(self.client.get("/api/listings?lat=500&lng=77").status_code, 422)
+
+    def test_zero_radius_is_refused(self):
+        self.assertEqual(self.client.get("/api/listings?max_distance_km=0").status_code, 422)
+
+    def test_overlong_search_is_refused(self):
+        self.assertEqual(self.client.get("/api/listings?q=" + "a" * 101).status_code, 422)
+
 
 class TestAnalyzeHardening(unittest.TestCase):
     def setUp(self):
@@ -162,6 +186,14 @@ class TestAnalyzeHardening(unittest.TestCase):
         self.assertEqual(r.json()["model"], "rejected")
         self.assertIn("pixels", r.json()["error"])
         detect.assert_not_called()
+
+    def test_out_of_range_form_coordinates_are_refused(self):
+        r = self.client.post(
+            "/api/analyze",
+            data={"lat": "500", "lng": "77"},
+            files={"file": ("p.jpg", io.BytesIO(photo()), "image/jpeg")},
+        )
+        self.assertEqual(r.status_code, 422)
 
 
 class TestUploadRoute(unittest.TestCase):

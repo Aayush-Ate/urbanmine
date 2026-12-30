@@ -16,7 +16,7 @@ try:
 except ImportError:
     pass
 
-from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, Response, UploadFile
+from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, Request, Response, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 
@@ -24,6 +24,7 @@ from app.ai.vision import AnalysisUnavailable, _last_debug, detect_materials, pr
 from app.auth import (
     create_access_token, get_current_user, hash_password, login_matches, public_user,
 )
+from app.core.bodycap import BodyCapMiddleware
 from app.core.catalog import MATERIAL_META
 from app.core.ratelimit import SlidingWindow, client_ip
 from app.core.scoring import haversine_km, match_score
@@ -32,7 +33,9 @@ from app.schemas import (
     RegisterRequest, RequestPatch,
 )
 from app.storage.images import THUMB_MAX, photo_jpeg
-from app.storage.store import DATABASE_URL, UPLOAD_DIR, delete_image, load_db, load_image, save_db, save_image
+from app.storage.store import (
+    DATABASE_URL, UPLOAD_DIR, db_lock, delete_image, load_db, load_image, save_db, save_image,
+)
 
 # this is the main app object
 # all routes are attached to this
@@ -79,6 +82,17 @@ app.add_middleware(
     max_age=600,
 )
 
+# Multipart parsing happens before a route runs, so the route's own read cap
+# cannot stop an enormous body from being spooled to disk. This refuses any
+# /api body over its ceiling first. Analyze gets 2x the upload cap plus room
+# for form fields, so the route's own 200 + {error} reply still handles a
+# merely oversized photo (the UI reads that field).
+app.add_middleware(
+    BodyCapMiddleware,
+    default_cap=1_000_000,
+    overrides={"/api/analyze": MAX_UPLOAD_BYTES * 2 + 1_000_000},
+)
+
 
 @app.middleware("http")
 async def security_headers(request: Request, call_next):
@@ -110,19 +124,22 @@ def register(payload: RegisterRequest, request: Request):
     if not REGISTER_LIMIT.allow(client_ip(request)):
         raise HTTPException(status_code=429,
                             detail="Too many sign-ups from this address. Wait five minutes, then try again.")
-    db = load_db()
-    if any(u.get("email", "").lower() == payload.email for u in db["users"]):
-        raise HTTPException(status_code=409, detail="An account with this email already exists")
+    # Hash before taking the lock: PBKDF2 is slow and does not touch the store.
+    password_hash = hash_password(payload.password)
+    with db_lock:
+        db = load_db()
+        if any(u.get("email", "").lower() == payload.email for u in db["users"]):
+            raise HTTPException(status_code=409, detail="An account with this email already exists")
 
-    user = {
-        "id": str(uuid.uuid4())[:8],
-        "name": payload.name,
-        "email": payload.email,
-        "password_hash": hash_password(payload.password),
-        "created_at": datetime.now(timezone.utc).isoformat(),
-    }
-    db["users"].append(user)
-    save_db(db)
+        user = {
+            "id": str(uuid.uuid4())[:8],
+            "name": payload.name,
+            "email": payload.email,
+            "password_hash": password_hash,
+            "created_at": datetime.now(timezone.utc).isoformat(),
+        }
+        db["users"].append(user)
+        save_db(db)
     return {"token": create_access_token(user), "user": public_user(user)}
 
 
@@ -174,9 +191,9 @@ async def analyze(request: Request,
                   file: UploadFile = File(...),
                   # optional on purpose: a photo with no point is honest, and the
                   # server must never invent a city for it
-                  lat: Optional[float] = Form(None),
-                  lng: Optional[float] = Form(None),
-                  address: str = Form(""),
+                  lat: Optional[float] = Form(None, ge=-90, le=90),
+                  lng: Optional[float] = Form(None, ge=-180, le=180),
+                  address: str = Form("", max_length=300),
                   debug: bool = Form(False)):
     # This is the one route that can cost money and minutes, so it is limited.
     # Behind a proxy we trust (TRUST_PROXY_HEADERS=1) the socket peer is the
@@ -225,7 +242,11 @@ async def analyze(request: Request,
 
     # fid is a random id so two photos do not overwrite each other
     fid = f"{uuid.uuid4().hex[:10]}.jpg"
-    (UPLOAD_DIR / fid).write_bytes(photo)
+    try:
+        (UPLOAD_DIR / fid).write_bytes(photo)
+    except OSError:
+        # The disk is only a warm cache; Postgres below is the durable copy.
+        pass
     # the disk above is just a warm cache. postgres is the real copy,
     # because the host wipes the folder between requests.
     save_image(fid, photo, "image/jpeg")
@@ -235,7 +256,10 @@ async def analyze(request: Request,
     try:
         thumb = photo_jpeg(photo, THUMB_MAX, 72)
         thumb_fid = f"t{fid}"
-        (UPLOAD_DIR / thumb_fid).write_bytes(thumb)
+        try:
+            (UPLOAD_DIR / thumb_fid).write_bytes(thumb)
+        except OSError:
+            pass
         save_image(thumb_fid, thumb, "image/jpeg")
         thumb_url = f"/uploads/{thumb_fid}"
     except Exception:
@@ -282,11 +306,13 @@ async def analyze(request: Request,
 @app.post("/api/listings")
 def create_listing(payload: ListingConfirm, user: dict = Depends(get_current_user)):
     # when user clicks confirm on a detection, it becomes a listing here
-    db = load_db()
-
     # meta has the unit and default price for this material
     # comes from catalog.py MATERIAL_META
     meta = MATERIAL_META.get(payload.material, {"unit": "pcs", "price": 100})
+
+    # whitespace-only fields must not become the listing's title or unit
+    title = (payload.title or "").strip()
+    unit = (payload.unit or "").strip() or meta["unit"]
 
     # this is the listing dictionary that gets saved
     listing = {
@@ -294,14 +320,14 @@ def create_listing(payload: ListingConfirm, user: dict = Depends(get_current_use
         "owner_id": user["id"],
         "material": payload.material,
         "quantity": payload.quantity,
-        "unit": payload.unit or meta["unit"],
+        "unit": unit,
         "condition": payload.condition,
         "price_per_unit": payload.price_per_unit if payload.price_per_unit is not None else meta.get("price", 100),
         "lat": payload.lat,
         "lng": payload.lng,
         "address": payload.address,
         "contractor": payload.contractor.strip() or user["name"],
-        "title": payload.title or f"{payload.material} — {payload.quantity}",
+        "title": title or f"{payload.material} — {payload.quantity}",
         "description": payload.description,
         "confidence": payload.confidence,
         "status": "active",
@@ -313,19 +339,21 @@ def create_listing(payload: ListingConfirm, user: dict = Depends(get_current_use
         "dimensions_label": payload.dimensions_label,
     }
 
-    # insert at the front so newest listings show first
-    db["listings"].insert(0, listing)
-    save_db(db)
+    with db_lock:
+        db = load_db()
+        # insert at the front so newest listings show first
+        db["listings"].insert(0, listing)
+        save_db(db)
     return listing
 
 
 @app.get("/api/listings")
-def list_listings(material: Optional[str] = None,
-                  condition: Optional[str] = None,
-                  q: Optional[str] = None,
-                  lat: Optional[float] = None,
-                  lng: Optional[float] = None,
-                  max_distance_km: float = 100):
+def list_listings(material: Optional[str] = Query(None, max_length=40),
+                  condition: Optional[str] = Query(None, max_length=20),
+                  q: Optional[str] = Query(None, max_length=100),
+                  lat: Optional[float] = Query(None, ge=-90, le=90),
+                  lng: Optional[float] = Query(None, ge=-180, le=180),
+                  max_distance_km: float = Query(100, gt=0, le=20_000)):
     # get all active listings, filtered and sorted by nearest first
     db = load_db()
 
@@ -378,48 +406,53 @@ def get_listing(lid: str):
 @app.patch("/api/listings/{lid}")
 def patch_listing(lid: str, p: ListingPatch, user: dict = Depends(get_current_user)):
     # edit a listing: change quantity, condition, price or status
-    db = load_db()
-    for l in db["listings"]:
-        if l["id"] == lid:
-            if l.get("owner_id") != user["id"]:
-                raise HTTPException(status_code=403, detail="Only the listing owner can edit it")
-            # p.model_dump(exclude_none=True) gives only the fields user sent
-            for k, v in p.model_dump(exclude_none=True).items():
-                l[k] = v
-            save_db(db)
-            return l
+    with db_lock:
+        db = load_db()
+        for l in db["listings"]:
+            if l["id"] == lid:
+                if l.get("owner_id") != user["id"]:
+                    raise HTTPException(status_code=403, detail="Only the listing owner can edit it")
+                # p.model_dump(exclude_none=True) gives only the fields user sent
+                for k, v in p.model_dump(exclude_none=True).items():
+                    l[k] = v
+                save_db(db)
+                return l
     raise HTTPException(status_code=404, detail="listing not found")
 
 
 @app.delete("/api/listings/{lid}")
 def delete_listing(lid: str, user: dict = Depends(get_current_user)):
     # removing a listing also removes its photos, so dead bytes do not pile up
-    db = load_db()
-    listing = next((l for l in db["listings"] if l["id"] == lid), None)
-    if not listing:
-        raise HTTPException(status_code=404, detail="listing not found")
-    if listing.get("owner_id") != user["id"]:
-        raise HTTPException(status_code=403, detail="Only the listing owner can delete it")
+    with db_lock:
+        db = load_db()
+        listing = next((l for l in db["listings"] if l["id"] == lid), None)
+        if not listing:
+            raise HTTPException(status_code=404, detail="listing not found")
+        if listing.get("owner_id") != user["id"]:
+            raise HTTPException(status_code=403, detail="Only the listing owner can delete it")
 
-    db["listings"] = [l for l in db["listings"] if l["id"] != lid]
-    # a request for a listing that is gone can never be accepted; drop it so
-    # the buyer's sent list does not keep a dead handshake
-    db["requests"] = [r for r in db["requests"] if r.get("listing_id") != lid]
+        db["listings"] = [l for l in db["listings"] if l["id"] != lid]
+        # a request for a listing that is gone can never be accepted; drop it so
+        # the buyer's sent list does not keep a dead handshake
+        db["requests"] = [r for r in db["requests"] if r.get("listing_id") != lid]
 
-    # two listings can point at the same photo, so only drop a file nothing else uses
-    for key in ("image_url", "thumb_url"):
-        url = listing.get(key)
-        if not url:
-            continue
-        fid = url.rsplit("/", 1)[-1]
-        still_used = any(
-            fid in (l.get("image_url") or "") or fid in (l.get("thumb_url") or "")
-            for l in db["listings"]
-        )
-        if not still_used:
-            delete_image(fid)
+        # two listings can point at the same photo, so only drop a file nothing
+        # else uses. Compare whole file names: a substring match let /uploads/xabc.jpg
+        # keep /uploads/abc.jpg alive forever.
+        for key in ("image_url", "thumb_url"):
+            url = listing.get(key)
+            if not url:
+                continue
+            fid = url.rsplit("/", 1)[-1]
+            still_used = any(
+                (l.get(k) or "").rsplit("/", 1)[-1] == fid
+                for l in db["listings"]
+                for k in ("image_url", "thumb_url")
+            )
+            if not still_used:
+                delete_image(fid)
 
-    save_db(db)
+        save_db(db)
     return {"deleted": lid}
 
 
@@ -446,30 +479,31 @@ def match(m: MatchRequest):
 @app.post("/api/requests")
 def create_request(r: BuyerRequest, user: dict = Depends(get_current_user)):
     # buyer clicks request material, this creates a pending request
-    db = load_db()
-    listing = next((l for l in db["listings"] if l["id"] == r.listing_id), None)
-    if not listing:
-        raise HTTPException(status_code=404, detail="listing not found")
-    if listing.get("status", "active") != "active":
-        raise HTTPException(status_code=400, detail="This listing is no longer available")
-    if listing.get("owner_id") == user["id"]:
-        raise HTTPException(status_code=400, detail="You cannot request your own listing")
+    with db_lock:
+        db = load_db()
+        listing = next((l for l in db["listings"] if l["id"] == r.listing_id), None)
+        if not listing:
+            raise HTTPException(status_code=404, detail="listing not found")
+        if listing.get("status", "active") != "active":
+            raise HTTPException(status_code=400, detail="This listing is no longer available")
+        if listing.get("owner_id") == user["id"]:
+            raise HTTPException(status_code=400, detail="You cannot request your own listing")
 
-    req = {
-        "id": str(uuid.uuid4())[:8],
-        "listing_id": r.listing_id,
-        "listing_title": listing["title"],
-        "contractor": listing.get("contractor"),
-        "buyer_id": user["id"],
-        "buyer_name": (r.buyer_name or "").strip() or user["name"],
-        "buyer_type": r.buyer_type,
-        "quantity": r.quantity or listing["quantity"],
-        "message": r.message,
-        "status": "pending",
-        "created_at": datetime.now(timezone.utc).isoformat(),
-    }
-    db["requests"].insert(0, req)
-    save_db(db)
+        req = {
+            "id": str(uuid.uuid4())[:8],
+            "listing_id": r.listing_id,
+            "listing_title": listing["title"],
+            "contractor": listing.get("contractor"),
+            "buyer_id": user["id"],
+            "buyer_name": (r.buyer_name or "").strip() or user["name"],
+            "buyer_type": r.buyer_type,
+            "quantity": r.quantity or listing["quantity"],
+            "message": r.message,
+            "status": "pending",
+            "created_at": datetime.now(timezone.utc).isoformat(),
+        }
+        db["requests"].insert(0, req)
+        save_db(db)
     return req
 
 
@@ -508,26 +542,27 @@ def _apply_request_acceptance(db, req):
 @app.patch("/api/requests/{rid}")
 def patch_request(rid: str, p: RequestPatch, user: dict = Depends(get_current_user)):
     # contractor accepts or declines a request for a listing they own
-    db = load_db()
-    for r in db["requests"]:
-        if r["id"] == rid:
-            listing = next((l for l in db["listings"] if l["id"] == r.get("listing_id")), None)
-            if not listing or listing.get("owner_id") != user["id"]:
-                raise HTTPException(status_code=403, detail="Only the listing owner can respond to this request")
-            prev_status = r.get("status")
-            # Accepted or declined is final. Flipping accepted → declined →
-            # accepted re-ran the stock deduction on the same request and
-            # silently lost inventory twice.
-            if prev_status != "pending" and p.status != prev_status:
-                raise HTTPException(status_code=409, detail="This request was already answered")
-            if prev_status == "pending" and p.status == "accepted":
-                if listing.get("status", "active") != "active":
-                    raise HTTPException(status_code=409,
-                                        detail="This listing is no longer available")
-                _apply_request_acceptance(db, r)
-            r["status"] = p.status
-            save_db(db)
-            return {**r, "direction": "incoming"}
+    with db_lock:
+        db = load_db()
+        for r in db["requests"]:
+            if r["id"] == rid:
+                listing = next((l for l in db["listings"] if l["id"] == r.get("listing_id")), None)
+                if not listing or listing.get("owner_id") != user["id"]:
+                    raise HTTPException(status_code=403, detail="Only the listing owner can respond to this request")
+                prev_status = r.get("status")
+                # Accepted or declined is final. Flipping accepted → declined →
+                # accepted re-ran the stock deduction on the same request and
+                # silently lost inventory twice.
+                if prev_status != "pending" and p.status != prev_status:
+                    raise HTTPException(status_code=409, detail="This request was already answered")
+                if prev_status == "pending" and p.status == "accepted":
+                    if listing.get("status", "active") != "active":
+                        raise HTTPException(status_code=409,
+                                            detail="This listing is no longer available")
+                    _apply_request_acceptance(db, r)
+                r["status"] = p.status
+                save_db(db)
+                return {**r, "direction": "incoming"}
     raise HTTPException(status_code=404, detail="request not found")
 
 

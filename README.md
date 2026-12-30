@@ -59,7 +59,7 @@ python -m uvicorn app.main:app --port 8000
 
 ```bash
 cd backend
-python -m pytest -q                           # 123 tests, all stdlib‑only; VLM stubbed
+python -m pytest -q                           # 136 tests, all stdlib‑only; VLM stubbed
 ```
 
 ### Docker
@@ -103,7 +103,8 @@ urbanmine/
 │   │   ├── core/
 │   │   │   ├── catalog.py     16 materials: units, salvage prices, CO2, prompts, gates
 │   │   │   ├── scoring.py     distance + match score + quantity
-│   │   │   └── ratelimit.py   per-client limit on the expensive route
+│   │   │   ├── ratelimit.py   per-client limit on the expensive route
+│   │   │   └── bodycap.py     refuse over-cap request bodies before parsing
 │   │   ├── ai/
 │   │   │   ├── vision.py      Gemini‑only: detect_materials / provider_name / AnalysisUnavailable / _last_debug
 │   │   │   └── vlm.py         hosted model: vlm_detect / model_id / DEFAULT_CONFIG / last_error
@@ -160,6 +161,7 @@ question does this file answer" in one sentence, the file is doing too much.
 | `app/ai/vision.py` | What is in this photo? Gemini‑only: returns `AnalysisUnavailable` → 503 instead of an empty "clean site". |
 | `app/ai/vlm.py` | What is in this photo, answered by a hosted model in one call? Validated against the catalog; returns `None` so the local path can take over. |
 | `app/core/ratelimit.py` | How often may one client call the expensive route? In‑memory sliding window, per instance. |
+| `app/core/bodycap.py` | How big may a request body be? Refuses over-cap `/api` bodies before multipart/JSON parsing. |
 | `app/storage/store.py` | Where do listings live? Postgres when `DATABASE_URL` is set, `data.json` when it is not. Same two functions either way. |
 | `app/storage/images.py` | How big is a stored photo? One bounded 1600px copy and one 480px thumbnail. |
 

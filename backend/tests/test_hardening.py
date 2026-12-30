@@ -157,5 +157,42 @@ class TestContainerIgnoresForwardedHeaders(unittest.TestCase):
             self.assertIn("--no-proxy-headers", text, f"{name} must not trust proxy headers")
 
 
+class TestConcurrentWrites(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.real_data_file = store.DATA_FILE
+        store.DATA_FILE = Path(self.tmp.name) / "data.json"
+
+    def tearDown(self):
+        store.DATA_FILE = self.real_data_file
+        self.tmp.cleanup()
+
+    def test_two_registrations_at_once_both_survive(self):
+        # Routes read, change and save as separate steps in worker threads. A
+        # slow save makes the interleave real: without db_lock both loaded the
+        # same snapshot and the second save erased the first account.
+        import time
+        from concurrent.futures import ThreadPoolExecutor
+        from app import main
+        real_save = main.save_db
+
+        def slow_save(db):
+            time.sleep(0.05)
+            real_save(db)
+
+        def register(email):
+            client = TestClient(main.app)
+            return client.post("/api/auth/register", json={
+                "name": "User", "email": email, "password": "password123",
+            }).status_code
+
+        with mock.patch.object(main, "save_db", side_effect=slow_save):
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                codes = list(pool.map(register, ["one@example.com", "two@example.com"]))
+        self.assertEqual(codes, [200, 200])
+        emails = {u["email"] for u in store.load_db()["users"]}
+        self.assertEqual(emails, {"one@example.com", "two@example.com"})
+
+
 if __name__ == "__main__":
     unittest.main()

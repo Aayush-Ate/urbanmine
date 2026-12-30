@@ -73,6 +73,24 @@ class TestListingDelete(unittest.TestCase):
         # no dead handshake left on the buyer's sent list
         self.assertEqual(self.client.get("/api/requests", headers=bheaders).json(), [])
 
+    def test_a_similarly_named_photo_does_not_keep_the_deleted_photo(self):
+        # a substring check treated /uploads/xabc.jpg as a use of /uploads/abc.jpg
+        # and leaked the deleted file forever
+        real_dir = store.UPLOAD_DIR
+        with tempfile.TemporaryDirectory() as tmp:
+            store.UPLOAD_DIR = Path(tmp)
+            try:
+                (Path(tmp) / "abc.jpg").write_bytes(b"1")
+                (Path(tmp) / "xabc.jpg").write_bytes(b"2")
+                first = self._create(image_url="/uploads/abc.jpg")
+                self._create(image_url="/uploads/xabc.jpg")
+                r = self.client.delete(f"/api/listings/{first['id']}", headers=self.headers)
+                self.assertEqual(r.status_code, 200)
+                self.assertFalse((Path(tmp) / "abc.jpg").exists())
+                self.assertTrue((Path(tmp) / "xabc.jpg").exists())
+            finally:
+                store.UPLOAD_DIR = real_dir
+
 
 if __name__ == "__main__":
     unittest.main()
