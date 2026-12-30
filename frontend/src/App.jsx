@@ -8,6 +8,8 @@ import exifr from 'exifr'
 import LocationPicker from './components/LocationPicker.jsx'
 import MeasureModal from './components/MeasureModal.jsx'
 import AuthModal from './components/AuthModal.jsx'
+import ProfileModal from './components/ProfileModal.jsx'
+import ReportModal from './components/ReportModal.jsx'
 import ScanIllustration from './components/ScanIllustration.jsx'
 import uploadArt from './assets/illustrations/upload.svg'
 import searchArt from './assets/illustrations/search.svg'
@@ -316,6 +318,7 @@ export default function App() {
   // auth holds { token, user } when signed in
   const [auth, setAuth] = useState(null)
   const [authModal, setAuthModal] = useState({ open: false, reason: '' })
+  const [profileOpen, setProfileOpen] = useState(false)
 
   // on load, check if backend is alive and verify any saved JWT
   useEffect(() => {
@@ -342,6 +345,14 @@ export default function App() {
   const logout = () => {
     if (typeof window !== 'undefined') window.localStorage.removeItem(TOKEN_KEY)
     setAuth(null)
+    setProfileOpen(false)
+  }
+  const handleUserChange = (user) => {
+    if (user) setAuth(prev => (prev ? { ...prev, user } : prev))
+  }
+  const handleSession = (token, user) => {
+    if (typeof window !== 'undefined' && token) window.localStorage.setItem(TOKEN_KEY, token)
+    setAuth(prev => (prev ? { token: token || prev.token, user: user || prev.user } : prev))
   }
   const handleUnauthorized = (reason = 'Your session expired. Sign in again.') => {
     logout()
@@ -393,9 +404,14 @@ export default function App() {
           </div>
           <span className={health ? 'dot ok' : 'dot bad'} title="Backend status" />
           {auth ? (
-            <button type="button" className="m-auth-btn" onClick={logout} title={`Signed in as ${auth.user.email}`}>
-              {auth.user.name} · Log Out
-            </button>
+            <>
+              <button type="button" className="m-auth-btn" onClick={() => setProfileOpen(true)} title={`Account: ${auth.user.email}`}>
+                {auth.user.name}
+              </button>
+              <button type="button" className="m-auth-btn" onClick={logout} title="Log out">
+                Log Out
+              </button>
+            </>
           ) : (
             <button type="button" className="m-auth-btn" onClick={() => openAuth()}>
               Sign In
@@ -429,6 +445,17 @@ export default function App() {
             reason={authModal.reason}
             onSuccess={handleAuthSuccess}
             onClose={() => setAuthModal({ open: false, reason: '' })}
+          />
+        )}
+        {profileOpen && auth && (
+          <ProfileModal
+            apiBase={API}
+            token={auth.token}
+            user={auth.user}
+            onSession={handleSession}
+            onUserChange={handleUserChange}
+            onLogout={logout}
+            onClose={() => setProfileOpen(false)}
           />
         )}
       </div>
@@ -478,6 +505,7 @@ export default function App() {
             {auth ? (
               <>
                 <span className="auth-user" title={auth.user.email}>{auth.user.name}</span>
+                <button type="button" className="cta ghost sm" onClick={() => setProfileOpen(true)}>Profile</button>
                 <button type="button" className="cta ghost sm" onClick={logout}>Log Out</button>
               </>
             ) : (
@@ -502,6 +530,17 @@ export default function App() {
           reason={authModal.reason}
           onSuccess={handleAuthSuccess}
           onClose={() => setAuthModal({ open: false, reason: '' })}
+        />
+      )}
+      {profileOpen && auth && (
+        <ProfileModal
+          apiBase={API}
+          token={auth.token}
+          user={auth.user}
+          onSession={handleSession}
+          onUserChange={handleUserChange}
+          onLogout={logout}
+          onClose={() => setProfileOpen(false)}
         />
       )}
     </div>
@@ -1191,6 +1230,8 @@ function MarketPanel({ auth, onRequireAuth, onUnauthorized, onGoUpload }) {
   // steps on purpose: no window.confirm(), no alert(), same as the rest of the app.
   const [pendingDel, setPendingDel] = useState(null)
   const [delError, setDelError] = useState('')
+  const [reportFor, setReportFor] = useState(null)
+  const [marking, setMarking] = useState('')
   // zoom holds the listing photo that is open
   const [zoom, setZoom] = useState(null)
   const request = async (l) => {
@@ -1249,6 +1290,32 @@ function MarketPanel({ auth, onRequireAuth, onUnauthorized, onGoUpload }) {
     setZoom(null)
     setNotice(`Removed: ${l.title}. Its photo goes too if nothing else uses it.`)
     load()
+  }
+
+  const markSold = async (l) => {
+    if (!auth?.token) { onRequireAuth('Sign in to update your listing.'); return }
+    setDelError('')
+    setNotice('')
+    setMarking(l.id)
+    try {
+      const r = await fetch(`${API}/api/listings/${l.id}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${auth.token}` },
+        body: JSON.stringify({ status: 'sold' }),
+      })
+      if (r.status === 401) { onUnauthorized('Sign in to update your listing.'); return }
+      if (!r.ok) {
+        const err = await r.json().catch(() => ({}))
+        setDelError(err.detail || 'Could not update that listing.')
+        return
+      }
+      setNotice(`Marked sold: ${l.title}.`)
+      load()
+    } catch {
+      setDelError('Could not reach the server. Listing was not updated.')
+    } finally {
+      setMarking('')
+    }
   }
 
   return (
@@ -1317,6 +1384,9 @@ function MarketPanel({ auth, onRequireAuth, onUnauthorized, onGoUpload }) {
                 {auth?.user && l.owner_id === auth.user.id ? (
                   <>
                     <span className="tag own">Your listing</span>
+                    <button type="button" className="cta ghost sm" onClick={() => markSold(l)} disabled={marking === l.id}>
+                      {marking === l.id ? 'Updating…' : 'Mark sold'}
+                    </button>
                     {pendingDel === l.id ? (
                       <>
                         <button className="cta sm" onClick={() => remove(l)}>Tap again to remove<span className="cta-ic">✕</span></button>
@@ -1327,7 +1397,12 @@ function MarketPanel({ auth, onRequireAuth, onUnauthorized, onGoUpload }) {
                     )}
                   </>
                 ) : (
-                  <button className="cta ghost sm" onClick={() => request(l)} disabled={reqBusy}>{reqBusy ? 'Sending…' : 'Request material'}<span className="cta-ic">→</span></button>
+                  <>
+                    <button className="cta ghost sm" onClick={() => request(l)} disabled={reqBusy}>{reqBusy ? 'Sending…' : 'Request material'}<span className="cta-ic">→</span></button>
+                    {auth?.user && (
+                      <button type="button" className="cta ghost sm" onClick={() => setReportFor(l)}>Report</button>
+                    )}
+                  </>
                 )}
               </div>
             </div></div>
@@ -1349,6 +1424,18 @@ function MarketPanel({ auth, onRequireAuth, onUnauthorized, onGoUpload }) {
         </div></div>
       </div>
       {zoom && <CropViewer {...zoom} onClose={() => setZoom(null)} />}
+      {reportFor && auth?.token && (
+        <ReportModal
+          apiBase={API}
+          token={auth.token}
+          listing={reportFor}
+          onClose={() => setReportFor(null)}
+          onReported={() => {
+            setNotice(`Reported: ${reportFor.title}. A moderator will review it.`)
+            setReportFor(null)
+          }}
+        />
+      )}
     </div>
   )
 }
@@ -1442,6 +1529,9 @@ function RequestsPanel({ auth, onRequireAuth, onUnauthorized }) {
   const [view, setView] = useState('incoming')
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState('')
+  const [notice, setNotice] = useState('')
+  const [cancelId, setCancelId] = useState(null)
+  const [busyId, setBusyId] = useState('')
 
   useEffect(() => {
     if (!auth?.token) {
@@ -1482,6 +1572,32 @@ function RequestsPanel({ auth, onRequireAuth, onUnauthorized }) {
     }
     const j = await r.json()
     setRows(prev => prev.map(x => x.id === id ? j : x))
+  }
+
+  const cancelRequest = async (r) => {
+    if (!auth?.token) { onRequireAuth('Sign in to cancel a request.'); return }
+    setError('')
+    setNotice('')
+    setBusyId(r.id)
+    try {
+      const res = await fetch(`${API}/api/requests/${r.id}`, {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${auth.token}` },
+      })
+      if (res.status === 401) { onUnauthorized('Sign in to cancel a request.'); return }
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}))
+        setError(err.detail || 'Could not cancel that request.')
+        return
+      }
+      setRows(prev => prev.filter(x => x.id !== r.id))
+      setCancelId(null)
+      setNotice(`Request cancelled: ${r.listing_title}.`)
+    } catch {
+      setError('Could not reach the server. That request was not cancelled.')
+    } finally {
+      setBusyId('')
+    }
   }
 
   if (!auth?.token) {
@@ -1525,6 +1641,7 @@ function RequestsPanel({ auth, onRequireAuth, onUnauthorized }) {
           : 'Material requests you have sent to other contractors.'}
       </p>
       {error && <div className="err" role="alert">{error}</div>}
+      {notice && <div className="ok-box" role="status">{notice}</div>}
       {loading && <div className="skel"><i /><i /></div>}
       {!loading && shown.length === 0 && (
         <div className="empty empty-ill-wrap">
@@ -1551,6 +1668,21 @@ function RequestsPanel({ auth, onRequireAuth, onUnauthorized }) {
                 <button type="button" className="cta sm" onClick={() => setStatus(r.id, 'accepted')}>Accept</button>
                 {' '}
                 <button type="button" className="cta sm ghost" onClick={() => setStatus(r.id, 'declined')}>Decline</button>
+              </span>
+            ) : view === 'outgoing' && r.status === 'pending' ? (
+              <span className="req-actions">
+                {cancelId === r.id ? (
+                  <>
+                    <button type="button" className="cta sm ghost" onClick={() => cancelRequest(r)} disabled={busyId === r.id}>
+                      {busyId === r.id ? 'Cancelling…' : 'Confirm cancel'}
+                    </button>
+                    <button type="button" className="cta sm ghost" onClick={() => setCancelId(null)} disabled={busyId === r.id}>
+                      Keep
+                    </button>
+                  </>
+                ) : (
+                  <button type="button" className="cta sm ghost" onClick={() => setCancelId(r.id)}>Cancel</button>
+                )}
               </span>
             ) : <span className="mono small">{r.id}</span>}
           </div>

@@ -52,8 +52,10 @@ answers, it is doing too much.
 | `backend/app/core/notifications.py` | `verify_email`, `reset_password`, `new_request`, `request_answered` | Plain-text email wording only, no I/O. |
 | `backend/app/storage/store.py` | `load_db()`, `save_db(db)`, `db_lock`, `save_image`, `load_image`, `delete_image` | The Postgres/JSON seam. `db_lock` is an RLock in JSON mode and a row-locked transaction in Postgres mode. |
 | `backend/app/storage/images.py` | `photo_jpeg(raw, max_side, quality)` | One bounded copy, one thumbnail. Pillow only. |
-| `frontend/src/App.jsx` | shell and five panels | Layout and API calls. Sizing maths belongs in `lib/measureMath.js`. |
-| `frontend/src/components/PaymentsPanel.jsx` | `PaymentsPanel({ auth, onRequireAuth, onUnauthorized })` | UPI payment slips, UTR submit, seller approve/reject and refund. Built but parked: its tab is hidden until the gateway phase. |
+| `frontend/src/App.jsx` | shell and four panels | Layout and API calls. Sizing maths belongs in `lib/measureMath.js`. |
+| `frontend/src/components/AuthModal.jsx` | `AuthModal({ apiBase, reason, onSuccess, onClose })` | Sign in, sign up, forgot password and token reset. |
+| `frontend/src/components/ProfileModal.jsx` | `ProfileModal({ apiBase, token, user, onSession, onUserChange, onLogout, onClose })` | Profile edit, email verification, password change, logout-all, account delete. |
+| `frontend/src/components/ReportModal.jsx` | `ReportModal({ apiBase, token, listing, onClose, onReported })` | Sending a listing report. |
 | `frontend/src/lib/cesium.js` | `createViewer`, `flyTo`, `setPins` | Every Cesium quirk, in one place. |
 
 Safe to change freely: `scoring.py` and `catalog.py`. `vision.py` needs about

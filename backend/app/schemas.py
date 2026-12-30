@@ -130,6 +130,24 @@ class ListingPatch(BaseModel):
     condition: Optional[CONDITIONS] = None
     price_per_unit: Optional[float] = Field(default=None, ge=0, le=MAX_PRICE)
     status: Optional[LISTING_STATUS] = None
+    title: Optional[str] = Field(default=None, max_length=200)
+    description: Optional[str] = Field(default=None, max_length=2000)
+    address: Optional[str] = Field(default=None, max_length=300)
+
+    @field_validator("title")
+    @classmethod
+    def clean_title(cls, v):
+        if v is None:
+            return None
+        cleaned = v.strip()
+        if not cleaned:
+            raise ValueError("Title cannot be blank")
+        return cleaned
+
+    @field_validator("description", "address")
+    @classmethod
+    def clean_text(cls, v):
+        return v.strip() if isinstance(v, str) else v
 
 
 class MatchRequest(BaseModel):
@@ -168,7 +186,7 @@ EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 class RegisterRequest(BaseModel):
     name: str = Field(min_length=1, max_length=80)
     email: str = Field(min_length=3, max_length=160)
-    password: str = Field(min_length=6, max_length=128)
+    password: str = Field(min_length=8, max_length=128)
 
     @field_validator("name")
     @classmethod
@@ -267,7 +285,7 @@ class RefundRequest(BaseModel):
 
 class PasswordChange(BaseModel):
     current_password: str = Field(min_length=1, max_length=128)
-    new_password: str = Field(min_length=6, max_length=128)
+    new_password: str = Field(min_length=8, max_length=128)
 
 
 class ForgotPassword(BaseModel):
@@ -284,7 +302,7 @@ class ForgotPassword(BaseModel):
 
 class ResetPassword(BaseModel):
     token: str = Field(min_length=20, max_length=200)
-    new_password: str = Field(min_length=6, max_length=128)
+    new_password: str = Field(min_length=8, max_length=128)
 
 
 class VerifyEmail(BaseModel):

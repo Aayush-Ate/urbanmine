@@ -299,7 +299,9 @@ def forgot_password(payload: ForgotPassword, request: Request, background: Backg
         user = find_user_by_email(db, payload.email)
         if user:
             set_email_token(user, "reset", token, RESET_TTL_MIN)
-            save_db(db)
+        # Save even for an unknown email: skipping the write made "no such
+        # account" measurably faster and leaked which addresses exist.
+        save_db(db)
     # Same 200 either way: the reply must not tell a stranger which emails exist.
     if user:
         subject, body = reset_password_email(user["name"], token)
@@ -959,6 +961,23 @@ def patch_request(rid: str, p: RequestPatch, background: BackgroundTasks,
         )
         background.add_task(send_email, buyer["email"], subject, body)
     return answered
+
+
+@app.delete("/api/requests/{rid}")
+def cancel_request(rid: str, user: dict = Depends(get_current_user)):
+    # buyer withdraws a request only while it is still unanswered
+    with db_lock:
+        db = _fresh_db()
+        req = next((r for r in db["requests"] if r["id"] == rid), None)
+        if not req:
+            raise HTTPException(status_code=404, detail="request not found")
+        if req.get("buyer_id") != user["id"]:
+            raise HTTPException(status_code=403, detail="Only the buyer can cancel this request")
+        if req.get("status") != "pending":
+            raise HTTPException(status_code=409, detail="This request was already answered")
+        db["requests"] = [r for r in db["requests"] if r["id"] != rid]
+        save_db(db)
+    return {"deleted": rid}
 
 
 # ------------------------------------------------------------------- orders

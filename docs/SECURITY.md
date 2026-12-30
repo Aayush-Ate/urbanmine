@@ -28,9 +28,9 @@ independent audit before real users put real money through it.
 | 7 | Low | `bbox` could be inverted or outside the frame; the browser crops listing photos with those numbers, so the wrong object was shown. | **Fixed** |
 | 8 | Low | An oversized/invalid upload returned 200 with an `error` field rather than 4xx. | **Kept** — the UI reads the field, and the test suite pins the shape; changing it would break the client contract for no security gain. |
 | 9 | High | `DELETE /api/listings/{id}` and `PATCH` on listings and requests have **no authentication**. Anyone who can reach the URL can delete inventory. | **Fixed** — JWT auth and owner checks shipped 6 Dec 2026; verified in Round 2 |
-| 10 | Medium | Third-party scripts load without integrity hashes: Cesium from jsDelivr, fonts from Google Fonts. A compromised CDN could run code in the page. | **Open — CSP written report-only, not yet deployed; SRI still missing** |
+| 10 | Medium | Third-party scripts load without integrity hashes: Cesium from jsDelivr, fonts from Google Fonts. A compromised CDN could run code in the page. | **Partially fixed** — Cesium 1.119.0 script + widgets CSS now carry SRI hashes; Google Fonts still external; CSP still report-only |
 | 11 | Low | `?debug=1` on analyze returns internal detection state. No secrets, but it is an unbounded surface. | **Open** |
-| 12 | Info | Dependency ranges are `>=`, not pinned, so builds pick up new releases unreviewed. | **Partially fixed** — `requirements-slim.txt` is pinned to the tested versions (psycopg bounded until CI exercises it); legacy `requirements.txt` still uses ranges |
+| 12 | Info | Dependency ranges are `>=`, not pinned, so builds pick up new releases unreviewed. | **Partially fixed** — `requirements-slim.txt` is fully pinned (including psycopg 3.3.11); legacy `requirements.txt` still uses ranges |
 
 ## Round 2 — 14 December 2026 (local pentest)
 
@@ -44,7 +44,7 @@ request went to a deployed instance.
 | 14 | High | `/api/auth/login` had no limit. 60 wrong passwords in a row, all 401, no lockout. | **Fixed** |
 | 15 | High | The analyze limit was keyed on `CF-Connecting-IP` / `X-Forwarded-For`, which the caller writes. 25 analyses with a new header each time: 25 x 200, zero 429. uvicorn also rewrote the peer from `X-Forwarded-For` on localhost, so the socket fallback was forgeable too. | **Fixed** |
 | 16 | Low | `POST /api/auth/register` returns 409 for an existing email, so an attacker can learn which addresses have accounts. | **Open** — the UI shows that message; a generic reply is a product decision |
-| 17 | Low | Password minimum is 6 characters, and there is no reset flow and no token revocation (7-day tokens). | **Open** |
+| 17 | Low | Password minimum is 6 characters, and there is no reset flow and no token revocation (7-day tokens). | **Fixed** — reset flow and session revocation shipped in Round 6; minimum raised to 8 in Round 10 |
 
 Verified as already correct: a token signed `alg=none` is rejected, writes
 without a token return 401, and PATCH/DELETE on another user's listing returns
@@ -198,7 +198,7 @@ routes were reviewed as they were written; every protection below has a test in
 | 43 | Medium | Account recovery and verification need tokens; plaintext tokens in the store would be usable from a leaked `data.json`/DB row. | **Handled** — only SHA-256 hashes are stored; tokens are single-use, expire (`PASSWORD_RESET_TTL_MIN`, `EMAIL_VERIFY_TTL_HOURS`) and are never returned in API responses. |
 | 44 | Medium | Password change or logout left old 7-day JWTs working. | **Fixed** — tokens carry a `token_version` claim; changing/resetting a password or calling `POST /api/auth/logout-all` bumps it and invalidates every earlier token. |
 | 45 | Medium | A moderation role by email alone could be taken over by registering the admin address before the real owner, because registration does not require verification. | **Handled** — `ADMIN_EMAILS` only grants admin when `email_verified` is true *and* SMTP is configured; without SMTP the env list is the explicit local gate. Default (empty list) denies everyone. |
-| 46 | Low | `POST /api/auth/register` and `/api/auth/forgot-password` could be used to enumerate which emails have accounts. | **Partially handled** — register still returns 409 (finding 16, UI reads it); forgot-password always answers `{"ok": true}` and only sends mail for known addresses. Response time still differs slightly when a user exists (the save happens only then). **Open** side channel. |
+| 46 | Low | `POST /api/auth/register` and `/api/auth/forgot-password` could be used to enumerate which emails have accounts. | **Partially fixed** — register still returns 409 by UI decision (finding 16); forgot-password always answers `{"ok": true}` and now always writes the store so response timing matches unknown and known emails. |
 | 47 | Low | Email actions and reports are cheap to loop: reset mails, verification resends, report rows. | **Fixed** — `EMAIL_PER_5_MIN` (default 30) per address and action, `REPORTS_PER_HOUR` (default 20) per reporter. |
 | 48 | Low | Account deletion and password change are destructive; a stray request should not do them, and deletion must not leave orphan data. | **Handled** — both require the current password for change/delete; deletion removes the user's listings, their requests, and their reports inside one locked write. |
 | 49 | Low | A dead or hostile SMTP server could hang or fail a sign-up/request, and header newlines could inject mail headers. | **Handled** — mail is sent as a background task with a timeout, `send_email` never raises, and `To`/`Subject`/`From` have newlines flattened. |
@@ -312,6 +312,30 @@ A short pass over state transitions found while parking the payment UI.
 | 67 | Info | Frontend Payments tab was built before the gateway phase; user asked to keep payments last and hide the tab for now. | **Handled** — `PaymentsPanel.jsx` and its CSS stay parked; the tab, mobile column and request shortcut buttons are removed from the visible shell until payment work resumes. |
 
 Tests: new cases in `tests/test_orders.py`. Suite is 215 tests.
+
+
+## Round 10 — 30 December 2026 (non-payment UI + small fixes)
+
+The payments UI was dropped from the app at the user's request: the parked
+Payments tab, component and CSS are removed, while the order/UPI backend from
+Round 7 stays as tested API-only code.
+
+| # | Severity | Finding | Status |
+|---|---|---|---|
+| 68 | Info | Payments tab was parked and uncommitted; user asked to drop it for now. | **Dropped** — visible app is back to Upload, Marketplace, Smart Match, Requests; parked frontend files removed. Backend `/api/orders` endpoints remain. |
+| 69 | Medium | Backend account/trust features from Round 6 had no UI: password reset, email verification, profile edit, reporting, buyer request cancel, owner mark-sold. | **Fixed** — AuthModal gained forgot/reset flows; new ProfileModal (profile, email verify/resend, password change, logout-all, delete account) and ReportModal; Requests has two-step cancel for pending sent requests; owner listings have Mark sold. Backend gained `DELETE /api/requests/{rid}` for the buyer. |
+| 70 | Low | `PATCH /api/listings/{id}` could not edit title, description or address. | **Fixed** — ListingPatch accepts those fields, trimmed and capped; blank title is 422. |
+| 71 | Low | Password minimum was 6; forgot-password skipped the store write for unknown emails, leaking account existence by timing. | **Fixed** — new/changed/reset passwords need 8 characters; forgot-password always saves so the response cost matches; UI placeholder updated. |
+| 72 | Low | Cesium loaded without SRI; dependencies had no vulnerability audit; psycopg was unpinned. | **Fixed** — Cesium script and widgets CSS carry SHA-384 integrity; CI runs `pip-audit` and `npm audit --omit=dev --audit-level=high`; requirements-slim fully pinned. |
+
+**Still open:** Google Fonts remain external (no SRI), CSP stays report-only,
+backups/monitoring are scripted not scheduled, live Postgres paths (row lock,
+backup/restore) still need a real drill, email verification stays optional and
+register still returns 409 by choice. See `docs/OPERATIONS.md` for the ops
+checklist.
+
+Tests: new cases in `tests/test_requests.py` and `tests/test_security.py`.
+Suite is 219 tests.
 
 ## What changed
 

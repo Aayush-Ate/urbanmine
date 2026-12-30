@@ -130,6 +130,46 @@ class TestListingValidation(unittest.TestCase):
         self.assertEqual(r.status_code, 200)
         self.assertEqual(r.json()["dimensions"], {"length_mm": 2400.0, "kg": 12.5})
 
+    def test_owner_can_edit_listing_text_and_price(self):
+        created = self.client.post("/api/listings", json={
+            "material": "Wood", "quantity": 5, "title": "Old title",
+        }, headers=self.headers).json()
+        r = self.client.patch(f"/api/listings/{created['id']}", json={
+            "title": "  Teak offcuts  ", "description": " Dry under cover ",
+            "address": " Peenya ", "price_per_unit": 80,
+        }, headers=self.headers)
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.json()["title"], "Teak offcuts")
+        self.assertEqual(r.json()["description"], "Dry under cover")
+        self.assertEqual(r.json()["address"], "Peenya")
+        self.assertEqual(r.json()["price_per_unit"], 80)
+        blank = self.client.patch(f"/api/listings/{created['id']}", json={"title": "   "},
+                                  headers=self.headers)
+        self.assertEqual(blank.status_code, 422)
+
+
+class TestPasswordPolicy(unittest.TestCase):
+    def setUp(self):
+        from app import main
+        self.client = TestClient(main.app)
+        self.tmp = tempfile.TemporaryDirectory()
+        self.real_data_file = store.DATA_FILE
+        store.DATA_FILE = Path(self.tmp.name) / "data.json"
+
+    def tearDown(self):
+        store.DATA_FILE = self.real_data_file
+        self.tmp.cleanup()
+
+    def test_new_passwords_need_eight_characters(self):
+        short = self.client.post("/api/auth/register", json={
+            "name": "Asha", "email": "asha@example.com", "password": "1234567",
+        })
+        self.assertEqual(short.status_code, 422)
+        ok = self.client.post("/api/auth/register", json={
+            "name": "Asha", "email": "asha@example.com", "password": "12345678",
+        })
+        self.assertEqual(ok.status_code, 200)
+
 
 class TestListingQueryBounds(unittest.TestCase):
     def setUp(self):

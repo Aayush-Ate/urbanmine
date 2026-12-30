@@ -377,3 +377,17 @@ input, select {
 .tag.ok { background: var(--green); color: #e6e6e6; }
 .tag.bad { background: var(--red); color: #fff; }
 .tag.own { background: #c6c6c6; color: var(--ink); border: 1px solid var(--line); }
+
+/* Account modal, forgot/reset link, request cancel and report actions */
+.auth-link { justify-self: start; border: 0; background: none; padding: 0; font: inherit; font-size: 13px; font-weight: 700; color: var(--forest); text-decoration: underline; cursor: pointer; }
+.auth-info { margin: 0 0 10px; color: #d9d9d9; }
+.profile-modal { width: min(580px, 94vw); max-height: 92vh; overflow: auto; }
+.profile-section { border-top: 1px dashed var(--line); padding: 14px 0 4px; margin-top: 8px; display: grid; gap: 8px; }
+.profile-section h3 { margin: 0; font-family: var(--font-display); font-weight: 600; font-size: 19px; text-transform: uppercase; letter-spacing: .02em; }
+.profile-form { display: grid; gap: 10px; }
+.profile-form .frow { margin: 0; }
+.cta.danger { background: var(--red); color: #1f1f1f; }
+.cta.danger:hover { background: #e0433a; }
+.req-actions { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; justify-content: flex-end; }
+.req-actions .cta { margin-top: 0; }
+.m-auth-btn { max-width: 110px; overflow: hidden; text-overflow: ellipsis; }

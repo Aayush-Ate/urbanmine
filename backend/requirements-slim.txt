@@ -7,8 +7,8 @@
 # imports ultralytics inside a try/except, so with these requirements they simply
 # report "not available" and the Gemini path serves every photo.
 # Pinned to the versions the test suite ran against on 30 December 2026.
-# psycopg is not installed in the local test environment, so it keeps an upper
-# bound until CI has installed and exercised it on a pull request.
+# psycopg is not installed in the local test environment; its pin is the
+# current 3.3 release from PyPI and is first exercised by CI on a push/PR.
 fastapi==0.162.0
 uvicorn[standard]==0.54.0
 python-multipart==0.0.32
@@ -16,6 +16,6 @@ pydantic==2.14.4
 pillow==13.0.0
 # detect_math imports numpy at module level, so it stays.
 numpy==2.5.1
-psycopg[binary]>=3.2,<4
+psycopg[binary]==3.3.11
 PyJWT==2.15.1
 python-dotenv==1.2.4

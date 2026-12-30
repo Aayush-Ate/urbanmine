@@ -172,6 +172,29 @@ class TestRequestAcceptInventory(unittest.TestCase):
         self.assertEqual(updated["status"], "active")
         self.assertEqual(updated["quantity"], 40)
 
+    def test_buyer_can_cancel_a_pending_request(self):
+        listing = self._create_listing(quantity=100)
+        req = self._create_request(listing["id"], quantity=40)
+        self.assertEqual(self.client.delete(
+            f"/api/requests/{req['id']}", headers=self.buyer2_headers,
+        ).status_code, 403)
+        r = self.client.delete(f"/api/requests/{req['id']}", headers=self.buyer_headers)
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.json(), {"deleted": req["id"]})
+        self.assertEqual(self.client.get("/api/requests", headers=self.buyer_headers).json(), [])
+        self.assertEqual(self.client.get("/api/requests", headers=self.seller_headers).json(), [])
+        self.assertEqual(self.client.delete(
+            f"/api/requests/{req['id']}", headers=self.buyer_headers,
+        ).status_code, 404)
+
+    def test_cannot_cancel_an_answered_request(self):
+        listing = self._create_listing(quantity=100)
+        req = self._create_request(listing["id"], quantity=40)
+        self.client.patch(f"/api/requests/{req['id']}", json={"status": "declined"},
+                          headers=self.seller_headers)
+        r = self.client.delete(f"/api/requests/{req['id']}", headers=self.buyer_headers)
+        self.assertEqual(r.status_code, 409)
+
 
 if __name__ == "__main__":
     unittest.main()

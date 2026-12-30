@@ -88,9 +88,9 @@ step.
 
 `.github/workflows/ci.yml` runs on every push and pull request:
 
-- backend: `python -m unittest discover -s tests -v` (stdlib types, models
-  stubbed; no network or weights needed)
-- frontend: `npm ci && npm run build`
+- backend: `pip install -r requirements-slim.txt`, `pip-audit`, then
+  `python -m unittest discover -s tests -v` (models stubbed; no weights needed)
+- frontend: `npm ci`, `npm audit --omit=dev --audit-level=high`, `npm run build`
 
 Locally the same checks are:
 

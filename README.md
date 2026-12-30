@@ -60,7 +60,7 @@ python -m uvicorn app.main:app --port 8000
 
 ```bash
 cd backend
-python -m pytest -q                           # 215 tests, all stdlib‑only; VLM stubbed
+python -m pytest -q                           # 219 tests, all stdlib‑only; VLM stubbed
 ```
 
 ### Docker
@@ -140,8 +140,9 @@ urbanmine/
         ├── components/
         │   ├── LocationPicker.jsx
         │   ├── MeasureModal.jsx   4‑corner + 2‑tap ruler
-        │   ├── AuthModal.jsx    sign‑in / sign‑up with amber illustration
-        │   ├── PaymentsPanel.jsx UPI payment slips (built, tab parked for gateway phase)
+        │   ├── AuthModal.jsx    sign‑in / sign‑up / forgot + reset password
+        │   ├── ProfileModal.jsx account edit, verify email, password, delete
+        │   ├── ReportModal.jsx  report a listing
         │   └── ScanIllustration.jsx amber loader
         ├── lib/
         │   ├── cesium.js
@@ -185,13 +186,14 @@ question does this file answer" in one sentence, the file is doing too much.
 | `app/storage/store.py` | Where do listings live? Postgres when `DATABASE_URL` is set, `data.json` when it is not. Same two functions either way. |
 | `app/storage/images.py` | How big is a stored photo? One bounded 1600px copy and one 480px thumbnail. |
 
-Frontend is the same idea: `App.jsx` for the shell and the five panels,
+Frontend is the same idea: `App.jsx` for the shell and the four panels,
 `LocationPicker` for "where is this", `MeasureModal` + `measureMath` for "how
 big is this", `cesium.js` for the globe, `styles.css` for the look.
-`PaymentsPanel.jsx` is built and parked for the payment-gateway phase: its tab
-is hidden for now, and the component holds the paper UPI challan UI (payee ID,
-reference, UTR submit, seller approve/reject, refund). `AuthModal.jsx` +
-`ScanIllustration.jsx` handle sign‑in and the amber loader.
+`AuthModal.jsx` covers sign-in, sign-up, forgot password and token reset;
+`ProfileModal.jsx` edits profile, verifies email, changes password, signs out
+other sessions and deletes the account; `ReportModal.jsx` reports a listing.
+`ScanIllustration.jsx` is the amber loader. The Payments tab was dropped for now;
+order/UPI endpoints remain API-only in the backend.
 Match score is material 40, quantity 25, distance 20 (zero past 50 km), condition 15.
 Quantities come from measured coverage, never from a random number.
 
