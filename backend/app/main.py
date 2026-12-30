@@ -26,8 +26,12 @@ from app.auth import (
 )
 from app.core.bodycap import BodyCapMiddleware
 from app.core.catalog import MATERIAL_META
+from app.core.listings import (
+    duplicate_listing, expire_listings, next_expiry, request_quantity, stock_allows,
+)
 from app.core.ratelimit import SlidingWindow, client_ip
 from app.core.scoring import haversine_km, match_score
+from app.core.search import matches_query
 from app.schemas import (
     BuyerRequest, ListingConfirm, ListingPatch, LoginRequest, MatchRequest,
     RegisterRequest, RequestPatch,
@@ -67,6 +71,10 @@ LOGIN_LIMIT = SlidingWindow(limit=int(os.getenv("LOGIN_PER_5_MIN", "10")), windo
 # minutes still stops a loop while leaving shared/NAT addresses and test
 # suites well under the cap.
 REGISTER_LIMIT = SlidingWindow(limit=int(os.getenv("REGISTER_PER_5_MIN", "200")), window_s=300)
+
+# Active listings older than this are marked expired and hidden from search,
+# match and new requests. Owners can renew by PATCHing status back to active.
+LISTING_TTL_DAYS = float(os.getenv("LISTING_TTL_DAYS", "30"))
 
 # In production the browser calls /api on its own origin (Vercel rewrites it to
 # this service), so "*" is only needed for a tunnel or a phone on the LAN.
@@ -166,7 +174,8 @@ def auth_me(user: dict = Depends(get_current_user)):
 def health():
     # this tells us if the server is alive and how many listings exist
     # store says where the data lives: postgres or json
-    db = load_db()
+    with db_lock:
+        db = _fresh_db()
     return {
         "status": "ok",
         "store": "postgres" if DATABASE_URL else "json",
@@ -175,6 +184,18 @@ def health():
         "listings": len(db["listings"]),
         "requests": len(db["requests"]),
     }
+
+
+def _now():
+    return datetime.now(timezone.utc)
+
+
+def _fresh_db():
+    """Load the store and sweep expired listings. Call while holding db_lock."""
+    db = load_db()
+    if expire_listings(db, _now(), LISTING_TTL_DAYS):
+        save_db(db)
+    return db
 
 
 def _analysis_rejected(error):
@@ -331,7 +352,7 @@ def create_listing(payload: ListingConfirm, user: dict = Depends(get_current_use
         "description": payload.description,
         "confidence": payload.confidence,
         "status": "active",
-        "created_at": datetime.now(timezone.utc).isoformat(),
+        "created_at": _now().isoformat(),
         "image_url": payload.image_url,
         "thumb_url": payload.thumb_url,
         "bbox": payload.bbox,
@@ -340,7 +361,13 @@ def create_listing(payload: ListingConfirm, user: dict = Depends(get_current_use
     }
 
     with db_lock:
-        db = load_db()
+        db = _fresh_db()
+        now = _now()
+        # a double-tap on Publish used to create two identical listings
+        duplicate = duplicate_listing(db["listings"], listing, now, LISTING_TTL_DAYS)
+        if duplicate is not None:
+            return duplicate
+        listing["expires_at"] = next_expiry(now, LISTING_TTL_DAYS)
         # insert at the front so newest listings show first
         db["listings"].insert(0, listing)
         save_db(db)
@@ -355,10 +382,12 @@ def list_listings(material: Optional[str] = Query(None, max_length=40),
                   lng: Optional[float] = Query(None, ge=-180, le=180),
                   max_distance_km: float = Query(100, gt=0, le=20_000)):
     # get all active listings, filtered and sorted by nearest first
-    db = load_db()
+    with db_lock:
+        db = _fresh_db()
+        listings = list(db["listings"])
 
-    # only show active listings, not deleted ones
-    out = [l for l in db["listings"] if l.get("status", "active") == "active"]
+    # only show active listings, not deleted or expired ones
+    out = [l for l in listings if l.get("status", "active") == "active"]
 
     # if user picked a material, keep only that material
     if material:
@@ -368,11 +397,9 @@ def list_listings(material: Optional[str] = Query(None, max_length=40),
     if condition:
         out = [l for l in out if l["condition"].lower() == condition.lower()]
 
-    # if user typed a search word, look in title, description and material
+    # free text: title, description, material and the catalog's synonyms
     if q:
-        needle = q.lower()
-        out = [l for l in out
-               if needle in (l.get("title", "") + l.get("description", "") + l["material"]).lower()]
+        out = [l for l in out if matches_query(l, q)]
 
     # if user gave a location, calculate distance and sort by nearest
     if lat is not None and lng is not None:
@@ -396,10 +423,11 @@ def list_listings(material: Optional[str] = Query(None, max_length=40),
 @app.get("/api/listings/{lid}")
 def get_listing(lid: str):
     # get one listing by its id
-    db = load_db()
-    for l in db["listings"]:
-        if l["id"] == lid:
-            return l
+    with db_lock:
+        db = _fresh_db()
+        for l in db["listings"]:
+            if l["id"] == lid:
+                return l
     raise HTTPException(status_code=404, detail="listing not found")
 
 
@@ -407,7 +435,7 @@ def get_listing(lid: str):
 def patch_listing(lid: str, p: ListingPatch, user: dict = Depends(get_current_user)):
     # edit a listing: change quantity, condition, price or status
     with db_lock:
-        db = load_db()
+        db = _fresh_db()
         for l in db["listings"]:
             if l["id"] == lid:
                 if l.get("owner_id") != user["id"]:
@@ -415,6 +443,9 @@ def patch_listing(lid: str, p: ListingPatch, user: dict = Depends(get_current_us
                 # p.model_dump(exclude_none=True) gives only the fields user sent
                 for k, v in p.model_dump(exclude_none=True).items():
                     l[k] = v
+                # switching back to active is also how an owner renews an old listing
+                if p.status == "active":
+                    l["expires_at"] = next_expiry(_now(), LISTING_TTL_DAYS)
                 save_db(db)
                 return l
     raise HTTPException(status_code=404, detail="listing not found")
@@ -424,7 +455,7 @@ def patch_listing(lid: str, p: ListingPatch, user: dict = Depends(get_current_us
 def delete_listing(lid: str, user: dict = Depends(get_current_user)):
     # removing a listing also removes its photos, so dead bytes do not pile up
     with db_lock:
-        db = load_db()
+        db = _fresh_db()
         listing = next((l for l in db["listings"] if l["id"] == lid), None)
         if not listing:
             raise HTTPException(status_code=404, detail="listing not found")
@@ -432,9 +463,17 @@ def delete_listing(lid: str, user: dict = Depends(get_current_user)):
             raise HTTPException(status_code=403, detail="Only the listing owner can delete it")
 
         db["listings"] = [l for l in db["listings"] if l["id"] != lid]
-        # a request for a listing that is gone can never be accepted; drop it so
-        # the buyer's sent list does not keep a dead handshake
-        db["requests"] = [r for r in db["requests"] if r.get("listing_id") != lid]
+        # Pending requests for a deleted listing can never be answered; answered
+        # ones are order history and stay, with the seller id attached so both
+        # sides still see them after the listing is gone.
+        kept_requests = []
+        for r in db["requests"]:
+            if r.get("listing_id") == lid:
+                if r.get("status") == "pending":
+                    continue
+                r.setdefault("owner_id", listing.get("owner_id"))
+            kept_requests.append(r)
+        db["requests"] = kept_requests
 
         # two listings can point at the same photo, so only drop a file nothing
         # else uses. Compare whole file names: a substring match let /uploads/xabc.jpg
@@ -460,10 +499,16 @@ def delete_listing(lid: str, user: dict = Depends(get_current_user)):
 def match(m: MatchRequest):
     # rank listings by how well they match what the buyer wants
     # score is material 40 + quantity 25 + distance 20 + condition 15
-    db = load_db()
+    with db_lock:
+        db = _fresh_db()
+        listings = list(db["listings"])
     scored = []
-    for l in db["listings"]:
+    for l in listings:
         if l.get("status") != "active":
+            continue
+        # a different material is not a partial match for this request; before
+        # this it still scored 68/100 and filled the results with unrelated lots
+        if str(l.get("material", "")).lower() != m.material.lower():
             continue
         # a listing with no coordinates has no distance, so it cannot be scored
         if l.get("lat") is None or l.get("lng") is None:
@@ -480,7 +525,7 @@ def match(m: MatchRequest):
 def create_request(r: BuyerRequest, user: dict = Depends(get_current_user)):
     # buyer clicks request material, this creates a pending request
     with db_lock:
-        db = load_db()
+        db = _fresh_db()
         listing = next((l for l in db["listings"] if l["id"] == r.listing_id), None)
         if not listing:
             raise HTTPException(status_code=404, detail="listing not found")
@@ -488,16 +533,30 @@ def create_request(r: BuyerRequest, user: dict = Depends(get_current_user)):
             raise HTTPException(status_code=400, detail="This listing is no longer available")
         if listing.get("owner_id") == user["id"]:
             raise HTTPException(status_code=400, detail="You cannot request your own listing")
+        if not stock_allows(listing, r.quantity):
+            raise HTTPException(
+                status_code=400,
+                detail=f"Only {float(listing.get('quantity', 0)):g} available for this listing",
+            )
+        # one pending request per buyer per listing; repeated taps or a refreshed
+        # form should not queue duplicate handshakes
+        if any(x.get("listing_id") == r.listing_id
+               and x.get("buyer_id") == user["id"]
+               and x.get("status") == "pending"
+               for x in db["requests"]):
+            raise HTTPException(status_code=409,
+                                detail="You already have a pending request for this listing")
 
         req = {
             "id": str(uuid.uuid4())[:8],
             "listing_id": r.listing_id,
             "listing_title": listing["title"],
             "contractor": listing.get("contractor"),
+            "owner_id": listing.get("owner_id"),
             "buyer_id": user["id"],
             "buyer_name": (r.buyer_name or "").strip() or user["name"],
             "buyer_type": r.buyer_type,
-            "quantity": r.quantity or listing["quantity"],
+            "quantity": request_quantity(listing, r.quantity),
             "message": r.message,
             "status": "pending",
             "created_at": datetime.now(timezone.utc).isoformat(),
@@ -514,7 +573,9 @@ def list_requests(user: dict = Depends(get_current_user)):
     owned_ids = {l["id"] for l in db["listings"] if l.get("owner_id") == user["id"]}
     out = []
     for r in db["requests"]:
-        if r.get("listing_id") in owned_ids:
+        # owner_id is kept on the request so accepted history survives deletion
+        # of the listing it was made against
+        if r.get("listing_id") in owned_ids or r.get("owner_id") == user["id"]:
             out.append({**r, "direction": "incoming"})
         elif r.get("buyer_id") == user["id"]:
             out.append({**r, "direction": "outgoing"})
@@ -526,7 +587,7 @@ def _apply_request_acceptance(db, req):
     listing = next((l for l in db["listings"] if l["id"] == req.get("listing_id")), None)
     if not listing:
         return
-    req_qty = req.get("quantity")
+    req_qty = request_quantity(listing, req.get("quantity"))
     avail_qty = listing.get("quantity", 0)
     if req_qty is not None and 0 < req_qty < avail_qty:
         remaining = round(avail_qty - req_qty, 4)
@@ -543,7 +604,7 @@ def _apply_request_acceptance(db, req):
 def patch_request(rid: str, p: RequestPatch, user: dict = Depends(get_current_user)):
     # contractor accepts or declines a request for a listing they own
     with db_lock:
-        db = load_db()
+        db = _fresh_db()
         for r in db["requests"]:
             if r["id"] == rid:
                 listing = next((l for l in db["listings"] if l["id"] == r.get("listing_id")), None)
@@ -559,6 +620,13 @@ def patch_request(rid: str, p: RequestPatch, user: dict = Depends(get_current_us
                     if listing.get("status", "active") != "active":
                         raise HTTPException(status_code=409,
                                             detail="This listing is no longer available")
+                    # two pending requests can both claim the same pile; the
+                    # second acceptance must not oversell what is left
+                    if not stock_allows(listing, r.get("quantity")):
+                        raise HTTPException(
+                            status_code=409,
+                            detail=f"Only {float(listing.get('quantity', 0)):g} left in this listing",
+                        )
                     _apply_request_acceptance(db, r)
                 r["status"] = p.status
                 save_db(db)

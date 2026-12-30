@@ -59,7 +59,7 @@ python -m uvicorn app.main:app --port 8000
 
 ```bash
 cd backend
-python -m pytest -q                           # 136 tests, all stdlib‑only; VLM stubbed
+python -m pytest -q                           # 147 tests, all stdlib‑only; VLM stubbed
 ```
 
 ### Docker

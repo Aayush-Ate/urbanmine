@@ -41,6 +41,27 @@ MATERIAL_META = {
     "Sand": {"unit": "cu ft", "price": 50, "icon": "⏳", "measure": "volume"},
 }
 
+# Words buyers type in free-text search that mean a catalog material. Lower
+# case; search.py also accepts a trailing "s".
+SEARCH_SYNONYMS = {
+    "Wood": ("timber", "lumber", "plank", "beam", "wooden", "teak"),
+    "Bricks": ("brick", "clay", "masonry"),
+    "Metal": ("steel", "iron", "scrap", "sheet"),
+    "Doors": ("door",),
+    "Windows": ("window", "glazing", "pane"),
+    "Concrete": ("cement", "rubble", "debris", "block"),
+    "Plywood": ("ply", "plywood board"),
+    "Rebar": ("reinforcement", "rod", "rebar"),
+    "Copper": ("wire", "copper wire"),
+    "Aluminium": ("aluminum", "alu"),
+    "PVC Pipes": ("pvc", "plastic", "pipe"),
+    "Tiles": ("tile", "ceramic", "floor tile"),
+    "Marble": ("granite", "stone", "slab"),
+    "Glass": ("glass pane", "glazing"),
+    "Gypsum": ("drywall", "plasterboard", "gypsum board"),
+    "Sand": ("gravel", "aggregate"),
+}
+
 # A photo cannot tell a sound plank from a rotten one, so the condition is a
 # guess and the price has to admit it: a Poor pile is worth a fraction of a
 # Good one. Keys match CONDITION_SCORES below.

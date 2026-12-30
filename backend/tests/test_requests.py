@@ -21,8 +21,12 @@ class TestRequestAcceptInventory(unittest.TestCase):
         buyer = self.client.post("/api/auth/register", json={
             "name": "Asha", "email": "asha@example.com", "password": "password123",
         })
+        buyer2 = self.client.post("/api/auth/register", json={
+            "name": "Vikram", "email": "vikram@example.com", "password": "password123",
+        })
         self.seller_headers = {"Authorization": f"Bearer {seller.json()['token']}"}
         self.buyer_headers = {"Authorization": f"Bearer {buyer.json()['token']}"}
+        self.buyer2_headers = {"Authorization": f"Bearer {buyer2.json()['token']}"}
 
     def tearDown(self):
         store.DATA_FILE = self.real_data_file
@@ -35,11 +39,11 @@ class TestRequestAcceptInventory(unittest.TestCase):
         self.assertEqual(r.status_code, 200)
         return r.json()
 
-    def _create_request(self, listing_id, quantity=None):
+    def _create_request(self, listing_id, quantity=None, headers=None):
         body = {"listing_id": listing_id, "buyer_name": "Asha"}
         if quantity is not None:
             body["quantity"] = quantity
-        r = self.client.post("/api/requests", json=body, headers=self.buyer_headers)
+        r = self.client.post("/api/requests", json=body, headers=headers or self.buyer_headers)
         self.assertEqual(r.status_code, 200)
         return r.json()
 
@@ -59,7 +63,7 @@ class TestRequestAcceptInventory(unittest.TestCase):
     def test_accepting_partial_requests_decrements_until_sold(self):
         listing = self._create_listing(quantity=100)
         req1 = self._create_request(listing["id"], quantity=40)
-        req2 = self._create_request(listing["id"], quantity=60)
+        req2 = self._create_request(listing["id"], quantity=60, headers=self.buyer2_headers)
 
         r1 = self.client.patch(
             f"/api/requests/{req1['id']}", json={"status": "accepted"}, headers=self.seller_headers,
@@ -126,7 +130,7 @@ class TestRequestAcceptInventory(unittest.TestCase):
     def test_a_pending_request_cannot_be_accepted_after_the_listing_sold(self):
         listing = self._create_listing(quantity=100)
         first = self._create_request(listing["id"], quantity=100)
-        second = self._create_request(listing["id"], quantity=50)
+        second = self._create_request(listing["id"], quantity=50, headers=self.buyer2_headers)
         self.client.patch(
             f"/api/requests/{first['id']}", json={"status": "accepted"}, headers=self.seller_headers,
         )
@@ -135,6 +139,38 @@ class TestRequestAcceptInventory(unittest.TestCase):
         )
         self.assertEqual(r.status_code, 409)
         self.assertEqual(self.client.get(f"/api/listings/{listing['id']}").json()["status"], "sold")
+
+    def test_duplicate_pending_request_is_refused(self):
+        listing = self._create_listing(quantity=100)
+        self._create_request(listing["id"], quantity=40)
+        r = self.client.post("/api/requests", json={
+            "listing_id": listing["id"], "quantity": 40,
+        }, headers=self.buyer_headers)
+        self.assertEqual(r.status_code, 409)
+
+    def test_request_more_than_available_is_refused(self):
+        listing = self._create_listing(quantity=50)
+        r = self.client.post("/api/requests", json={
+            "listing_id": listing["id"], "quantity": 51,
+        }, headers=self.buyer_headers)
+        self.assertEqual(r.status_code, 400)
+
+    def test_second_acceptance_cannot_oversell_remaining_stock(self):
+        listing = self._create_listing(quantity=100)
+        req1 = self._create_request(listing["id"], quantity=60)
+        req2 = self._create_request(listing["id"], quantity=60, headers=self.buyer2_headers)
+        self.assertEqual(self.client.patch(
+            f"/api/requests/{req1['id']}", json={"status": "accepted"}, headers=self.seller_headers,
+        ).status_code, 200)
+        # 40 left, second buyer asked for 60: refuse instead of marking it sold
+        r = self.client.patch(
+            f"/api/requests/{req2['id']}", json={"status": "accepted"}, headers=self.seller_headers,
+        )
+        self.assertEqual(r.status_code, 409)
+        self.assertEqual(r.json()["detail"], "Only 40 left in this listing")
+        updated = self.client.get(f"/api/listings/{listing['id']}").json()
+        self.assertEqual(updated["status"], "active")
+        self.assertEqual(updated["quantity"], 40)
 
 
 if __name__ == "__main__":

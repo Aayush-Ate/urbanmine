@@ -50,7 +50,7 @@ class TestListingDelete(unittest.TestCase):
         # both listings point at the same photo, so deleting one must not
         # leave the other pointing at a deleted file
         first = self._create(image_url="/uploads/keep.jpg", thumb_url="/uploads/tkeep.jpg")
-        self._create(image_url="/uploads/keep.jpg", thumb_url="/uploads/tkeep.jpg")
+        self._create(quantity=20, image_url="/uploads/keep.jpg", thumb_url="/uploads/tkeep.jpg")
         self.assertEqual(
             self.client.delete(f"/api/listings/{first['id']}", headers=self.headers).status_code,
             200,
@@ -72,6 +72,32 @@ class TestListingDelete(unittest.TestCase):
         )
         # no dead handshake left on the buyer's sent list
         self.assertEqual(self.client.get("/api/requests", headers=bheaders).json(), [])
+
+    def test_accepted_request_history_survives_listing_delete(self):
+        listing = self._create()
+        buyer = self.client.post("/api/auth/register", json={
+            "name": "Buyer", "email": "buyer@example.com", "password": "password123",
+        }).json()
+        bheaders = {"Authorization": f"Bearer {buyer['token']}"}
+        req = self.client.post(
+            "/api/requests", json={"listing_id": listing["id"]}, headers=bheaders,
+        ).json()
+        self.assertEqual(self.client.patch(
+            f"/api/requests/{req['id']}", json={"status": "accepted"}, headers=self.headers,
+        ).status_code, 200)
+        self.assertEqual(self.client.delete(
+            f"/api/listings/{listing['id']}", headers=self.headers,
+        ).status_code, 200)
+
+        # the transaction stays visible to both sides after the listing is gone
+        buyer_seen = self.client.get("/api/requests", headers=bheaders).json()
+        self.assertEqual(len(buyer_seen), 1)
+        self.assertEqual(buyer_seen[0]["status"], "accepted")
+        self.assertEqual(buyer_seen[0]["direction"], "outgoing")
+        seller_seen = self.client.get("/api/requests", headers=self.headers).json()
+        self.assertEqual(len(seller_seen), 1)
+        self.assertEqual(seller_seen[0]["status"], "accepted")
+        self.assertEqual(seller_seen[0]["direction"], "incoming")
 
     def test_a_similarly_named_photo_does_not_keep_the_deleted_photo(self):
         # a substring check treated /uploads/xabc.jpg as a use of /uploads/abc.jpg

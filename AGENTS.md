@@ -41,6 +41,8 @@ answers, it is doing too much.
 | `backend/app/ai/vlm.py` | `vlm_detect(bytes)`, `configured()` | The hosted provider. Validates the model's JSON against the catalog; returns `None` on any failure so the caller falls back. |
 | `backend/app/core/ratelimit.py` | `SlidingWindow(limit, window_s).allow(key)` | In-memory, per instance. No persistence, no shared state — say so if asked. |
 | `backend/app/core/bodycap.py` | `BodyCapMiddleware` | Request-body ceiling for `/api/*` applied before parsing. |
+| `backend/app/core/listings.py` | `expire_listings`, `duplicate_listing`, `stock_allows` | Listing lifecycle: expiry, duplicate guard, requested stock. Pure, `now` passed in. |
+| `backend/app/core/search.py` | `matches_query(listing, query)` | Free-text listing search expanded with `SEARCH_SYNONYMS`. Pure, no I/O. |
 | `backend/app/storage/store.py` | `load_db()`, `save_db(db)`, `save_image`, `load_image`, `delete_image` | The Postgres/JSON seam. Reads fresh every call, no cache. |
 | `backend/app/storage/images.py` | `photo_jpeg(raw, max_side, quality)` | One bounded copy, one thumbnail. Pillow only. |
 | `frontend/src/App.jsx` | shell and five panels | Layout and API calls. Sizing maths belongs in `lib/measureMath.js`. |
