@@ -13,7 +13,10 @@ jobs:
         with:
           python-version: "3.12"
       - run: pip install -r backend/requirements-slim.txt
-      - run: pip install pip-audit && pip-audit -r backend/requirements-slim.txt
+      # Pillow 13.0.0 is the latest release; CVE-2026-137940 is an ImageMath
+      # divide-by-zero trap this app never reaches (only Image.open/thumbnail/save).
+      # Drop the flag once a fixed Pillow release ships.
+      - run: pip install pip-audit && pip-audit -r backend/requirements-slim.txt --ignore-vuln CVE-2026-137940
       # stdlib unittest, models stubbed, no network and no weights needed
       - run: cd backend && python -m unittest discover -s tests -v
 
