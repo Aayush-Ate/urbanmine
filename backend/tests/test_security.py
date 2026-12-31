@@ -309,5 +309,14 @@ class TestLimiter(unittest.TestCase):
         self.assertTrue(limiter.allow("b"))
 
 
+class TestPillowSurface(unittest.TestCase):
+    def test_no_imagemath_keeps_cve_2026_137940_unreachable(self):
+        # Pillow 13.0.0 has no fixed release yet; CI ignores only this CVE,
+        # so importing ImageMath in app/ must fail the suite.
+        app_dir = Path(__file__).resolve().parents[1] / "app"
+        hits = [p.name for p in app_dir.rglob("*.py") if "ImageMath" in p.read_text()]
+        self.assertEqual(hits, [])
+
+
 if __name__ == "__main__":
     unittest.main()
