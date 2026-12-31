@@ -154,11 +154,15 @@ class TestAnalyzePrunesOrphans(unittest.TestCase):
         self.real_main_dir = main.UPLOAD_DIR
         self.real_store_dir = store.UPLOAD_DIR
         self.real_hours = main.ORPHAN_UPLOAD_HOURS
+        self.real_interval = main.ORPHAN_PRUNE_INTERVAL_S
         self.real_last = main._prune_last
         store.DATA_FILE = Path(self.tmp.name) / "data.json"
         main.UPLOAD_DIR = self.uploads
         store.UPLOAD_DIR = self.uploads
         main.ORPHAN_UPLOAD_HOURS = 0.001  # sweep files older than ~3.6 seconds
+        # Monotonic clock starts near 0 on a fresh CI runner, so the real
+        # one-hour throttle would skip the sweep entirely.
+        main.ORPHAN_PRUNE_INTERVAL_S = 0.0
         main._prune_last = 0.0
         old = time.time() - 3600
         for name in ("oldorphan.jpg", "keptref.jpg"):
@@ -173,6 +177,7 @@ class TestAnalyzePrunesOrphans(unittest.TestCase):
         self.main.UPLOAD_DIR = self.real_main_dir
         store.UPLOAD_DIR = self.real_store_dir
         self.main.ORPHAN_UPLOAD_HOURS = self.real_hours
+        self.main.ORPHAN_PRUNE_INTERVAL_S = self.real_interval
         self.main._prune_last = self.real_last
         self.tmp.cleanup()
 
