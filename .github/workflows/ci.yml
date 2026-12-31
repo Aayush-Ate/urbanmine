@@ -18,7 +18,8 @@ jobs:
       # Drop the flag once a fixed Pillow release ships.
       - run: pip install pip-audit && pip-audit -r backend/requirements-slim.txt --ignore-vuln CVE-2026-137940
       # stdlib unittest, models stubbed, no network and no weights needed
-      - run: cd backend && python -m unittest discover -s tests -v
+      # TestClient on Starlette 1.11 needs httpx2; test-only, kept out of the slim image.
+      - run: pip install httpx2==2.18.4 && cd backend && python -m unittest discover -s tests -v
 
   frontend:
     runs-on: ubuntu-latest
